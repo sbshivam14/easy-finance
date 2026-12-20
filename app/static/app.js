@@ -290,21 +290,41 @@ function progress(spent, budget) {
   const cls = spent > budget ? "over" : pct > 80 ? "warn" : "";
   return `<div class="bar ${cls}" style="margin-top:8px"><i style="width:${pct}%"></i></div>`;
 }
+/* ---------------------------------------------------------------- friends & split bills */
+const activeFriends = () => (S.friends || []).filter((f) => !f.archived);
+const friendName = (id) => (S.friends || []).find((f) => f.id === +id)?.name || "Friend";
+function toCents(str) { const v = parseFloat(String(str ?? "").replace(/[^0-9.\-]/g, "")); return Number.isFinite(v) ? Math.round(Math.abs(v) * 100) : 0; }
+const centsStr = (c) => (c / 100).toFixed(2);
+const firstName = (n) => String(n || "").split(" ")[0];
+/** What a row shows as its amount, and the small line under it for split bills. */
+function txAmountCell(t) {
+  if (t.type === "settle") return { cls: t.amount_cents > 0 ? "pos" : "muted", text: (t.amount_cents > 0 ? "+" : "−") + money(Math.abs(t.amount_cents)), note: "" };
+  if (t.type === "expense" && t.paid_by) return { cls: "", text: "−" + money(t.share_cents ?? t.amount_cents), note: `${esc(firstName(t.paid_by.name))} paid ${money(t.amount_cents)}` };
+  const base = { cls: t.type === "income" ? "pos" : t.type === "transfer" ? "muted" : "", text: (t.type === "income" ? "+" : t.type === "transfer" ? "" : "−") + money(t.amount_cents), note: "" };
+  if (t.type === "expense" && t.share_cents != null) base.note = `your share ${money(t.share_cents)}`;
+  return base;
+}
 function txTable(items, { showAccount = true } = {}) {
   if (!items.length) return `<div class="empty">No transactions yet. Tap the round <b>＋</b> button to add one.</div>`;
   return `<div class="table-wrap"><table class="tx-table"><thead><tr><th>Date</th><th>Category</th><th>Note</th>${showAccount ? '<th class="hide-sm">Account</th>' : ""}<th class="amt">Amount</th><th class="hide-sm"></th></tr></thead><tbody>
   ${items.map((t) => `<tr class="tx-row" data-edit="${t.id}" tabindex="0" title="Tap to edit">
     <td class="muted td-date">${fmtDate(t.date)}</td>
-    <td>${t.type === "transfer" ? `<span class="tx-cat"><span class="tx-icon">↔</span><span>Transfer <small>${esc(t.account || "?")} → ${esc(t.to_account || "?")}</small></span></span>` : `<span class="tx-cat"><span class="tx-icon">${esc(t.icon || "🏷️")}</span>${t.parent_category ? `<span><small>${esc(t.parent_category)} ›</small> ${esc(t.category)}</span>` : esc(t.category || "Uncategorized")}${t.recurring_id ? ' <span class="pill" title="Added by a recurring rule">🔁</span>' : ""}</span>`}</td>
+    <td>${t.type === "settle" ? `<span class="tx-cat"><span class="tx-icon">🤝</span><span>Settle-up <small>${esc((t.splits[0] || {}).name || "")}</small></span></span>` : t.type === "transfer" ? `<span class="tx-cat"><span class="tx-icon">↔</span><span>Transfer <small>${esc(t.account || "?")} → ${esc(t.to_account || "?")}</small></span></span>` : `<span class="tx-cat"><span class="tx-icon">${esc(t.icon || "🏷️")}</span>${t.parent_category ? `<span><small>${esc(t.parent_category)} ›</small> ${esc(t.category)}</span>` : esc(t.category || "Uncategorized")}${t.recurring_id ? ' <span class="pill" title="Added by a recurring rule">🔁</span>' : ""}</span>`}</td>
     <td class="td-note">${esc(t.description)} ${(t.tags || "").split(",").filter(Boolean).map((g) => `<span class="tag">${esc(g)}</span>`).join("")}</td>
     ${showAccount ? `<td class="hide-sm muted">${esc(t.account || "")}</td>` : ""}
-    <td class="amt ${t.type === "income" ? "pos" : t.type === "transfer" ? "muted" : ""}">${t.type === "income" ? "+" : t.type === "transfer" ? "" : "−"}${money(t.amount_cents)}</td>
+    ${(() => { const a = txAmountCell(t); return `<td class="amt ${a.cls}">${a.text}${a.note ? `<small class="split-note">${a.note}</small>` : ""}</td>`; })()}
     <td class="row-actions hide-sm"><span class="icon-btn" aria-hidden="true">✎</span></td></tr>`).join("")}
   </tbody></table></div>`;
 }
 function bindTxEdits(root, items) {
   $$("[data-edit]", root).forEach((b) => {
-    const open = () => openTx(items.find((t) => t.id === +b.dataset.edit));
+    const open = async () => {
+      const t = items.find((x) => x.id === +b.dataset.edit);
+      if (t.type !== "settle") return openTx(t);
+      const who = (t.splits[0] || {}).name || "a friend";
+      if (!(await ask(`${t.amount_cents > 0 ? `${who} paid you` : `You paid ${who}`} ${money(Math.abs(t.amount_cents))} on ${fmtDate(t.date)}. Delete this settle-up?`))) return;
+      await api(`/api/transactions/${t.id}`, { method: "DELETE" }); toast("Deleted"); render();
+    };
     b.addEventListener("click", open);
     b.addEventListener("keydown", (e) => e.key === "Enter" && open());
   });
@@ -317,7 +337,7 @@ function catItems(list, type) {
 const TILE_DEFAULTS = {
   dashboard: [["kpis", "This month's numbers", "full"], ["wealth", "Total wealth", "full"], ["trend", "Earnings vs expenses", "full"],
     ["donut", "Where the money went", "half"], ["spending", "Spending this month", "half"], ["budgets", "Budgets", "half"],
-    ["recent", "Recent transactions", "half"], ["accounts", "Accounts", "half"], ["upcoming", "Upcoming bills", "half"], ["goals", "Savings goals", "half"]],
+    ["recent", "Recent transactions", "half"], ["accounts", "Accounts", "half"], ["friends", "Friends & splits", "half"], ["upcoming", "Upcoming bills", "half"], ["goals", "Savings goals", "half"]],
   wealth: [["summary", "Net worth summary", "full"], ["mix", "Wealth at a glance", "full"], ["history", "Net worth history", "half"],
     ["donut", "What you own", "half"], ["assets", "Assets", "full"], ["debts", "Debts", "full"], ["accounts", "Bank accounts & cards", "full"]],
 };
@@ -444,10 +464,19 @@ V.dashboard = async (el) => {
     recent: { html: `<div class="card"><h3>Recent transactions <a href="#transactions">See all</a></h3><div data-list>${txTable(d.recent, { showAccount: false })}</div></div>`,
       after: (tile) => bindTxEdits(tile, d.recent) },
     accounts: { html: `<div class="card"><h3>Accounts <a href="#accounts">Manage</a></h3>${d.accounts.map((a) => `<div class="list-item"><i class="dot" style="background:${esc(a.color)}"></i><span>${kindIcon(a.kind)}</span><span class="grow">${esc(a.name)}</span>${a.kind === "credit" ? `<b class="num ${a.balance < 0 ? "neg" : "pos"}">${a.balance < 0 ? money(-a.balance) + " owed" : money(a.balance)}</b>` : `<b class="num ${a.balance < 0 ? "neg" : ""}">${money(a.balance)}</b>`}</div>`).join("")}</div>` },
+    friends: { html: friendsTile(d.friends) },
     upcoming: { html: `<div class="card"><h3>Upcoming bills this month <a href="#recurring">All</a></h3>${d.upcoming.length ? d.upcoming.map((r) => `<div class="list-item"><span>${esc(r.icon || "🔁")}</span><span class="grow">${esc(r.description || r.category)} <small>· ${fmtDate(r.due)}</small></span><b class="num ${r.type === "income" ? "pos" : ""}">${money(r.amount_cents)}</b></div>`).join("") : `<div class="muted">Nothing else due.</div>`}</div>` },
     goals: { html: `<div class="card"><h3>Savings goals <a href="#goals">Open</a></h3>${d.goals.length ? d.goals.slice(0, 4).map((g) => `<div class="budget-row"><span>${esc(g.icon)} ${esc(g.name)}</span><span class="num">${Math.round((g.saved_cents / g.target_cents) * 100)}%</span>${progress(g.saved_cents, g.target_cents).replace(/ (warn|over)/, "")}</div>`).join("") : `<div class="muted">No goals yet. <a href="#goals">Add one</a></div>`}</div>` },
   });
 };
+
+function friendsTile(f) {
+  if (!f) return `<div class="card"><h3>Friends &amp; splits</h3><div class="muted">No split bills yet.</div></div>`;
+  const people = f.people.map((p) => `<div class="list-item"><span class="avatar sm" style="background:${esc(p.color || "#22c55e")}">${esc(p.name.slice(0, 1).toUpperCase())}</span><span class="grow">${esc(p.name)}</span><b class="num ${p.balance > 0 ? "pos" : "neg"}">${p.balance > 0 ? "owes you " + money(p.balance) : "you owe " + money(-p.balance)}</b></div>`).join("");
+  return `<div class="card"><h3>Friends &amp; splits <a href="#friends">Open</a></h3>${f.owed_to_me || f.i_owe
+    ? `<div class="split-kpis"><div><small>Friends owe you</small><b class="num pos">${money(f.owed_to_me)}</b></div><div><small>You owe</small><b class="num ${f.i_owe ? "neg" : ""}">${money(f.i_owe)}</b></div></div>${people}`
+    : `<div class="muted">Everyone is settled up. To split a bill, turn on <b>Split with friends</b> in the ＋ sheet.</div>`}</div>`;
+}
 
 const TREND_RANGES = [["1m", "1M"], ["3m", "3M"], ["6m", "6M"], ["1y", "1Y"], ["3y", "3Y"]];
 const TREND_TITLES = { "1m": "this month, by day", "3m": "last 3 months, by week", "6m": "last 6 months", "1y": "last 12 months", "3y": "last 3 years, by quarter" };
@@ -480,7 +509,7 @@ V.transactions = async (el) => {
   const f = V.transactions.f ||= { q: "", type: "", category_id: "", account_id: "", all: false };
   el.innerHTML = `<div class="toolbar">
     <input id="fQ" placeholder="🔍 Search notes…" value="${esc(f.q)}">
-    <select id="fType"><option value="">All types</option><option value="expense">Expenses</option><option value="income">Income</option><option value="transfer">Transfers</option></select>
+    <select id="fType"><option value="">All types</option><option value="expense">Expenses</option><option value="income">Income</option><option value="transfer">Transfers</option><option value="settle">Settle-ups</option></select>
     <select id="fCat"><option value="">All categories</option>${catOptions()}</select>
     <select id="fAcc"><option value="">All accounts</option>${S.accounts.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("")}</select>
     <label style="flex-direction:row;align-items:center;margin:0;gap:6px"><input type="checkbox" id="fAll" ${f.all ? "checked" : ""}> All months</label>
@@ -901,6 +930,112 @@ V.wealth = async (el) => {
   });
 };
 
+V.friends = async (el) => {
+  const d = await api("/api/friends");
+  S.friends = d.friends.map(({ id, name, color, archived, splitwise_id }) => ({ id, name, color, archived, splitwise_id }));
+  const active = d.friends.filter((f) => !f.archived), archived = d.friends.filter((f) => f.archived);
+  const sw = S.settings.splitwise_connected === "1";
+  const row = (f) => `<div class="list-item friend-row" data-friend="${f.id}" tabindex="0">
+      <span class="avatar" style="background:${esc(f.color || "#22c55e")}">${esc(f.name.slice(0, 1).toUpperCase())}</span>
+      <span class="grow"><b>${esc(f.name)}</b>${f.splitwise_id ? ' <span class="pill">Splitwise</span>' : ""}<br><small>${f.balance > 0 ? "owes you" : f.balance < 0 ? "you owe" : "settled up"}</small></span>
+      <b class="num ${f.balance > 0 ? "pos" : f.balance < 0 ? "neg" : "muted"}">${money(Math.abs(f.balance))}</b>
+      ${f.balance ? `<button type="button" class="btn small" data-settle="${f.id}">Settle up</button>` : ""}</div><div class="friend-detail" data-detail="${f.id}" hidden></div>`;
+  el.innerHTML = `<div class="grid kpis two">
+      <div class="card kpi"><div class="label">Friends owe you</div><div class="value pos">${money(d.owed_to_me)}</div></div>
+      <div class="card kpi"><div class="label">You owe friends</div><div class="value ${d.i_owe ? "neg" : ""}">${money(d.i_owe)}</div></div></div>
+    <div class="card sw-strip">${sw
+      ? `<span class="grow">🔗 Splitwise connected${S.settings.splitwise_last_sync ? ` · synced ${esc(swWhen(S.settings.splitwise_last_sync))}` : ""}${S.settings.splitwise_last_error ? `<br><small class="warn-text">${esc(S.settings.splitwise_last_error)}</small>` : ""}</span><button type="button" class="btn small" id="swSyncNow">Sync now</button>`
+      : `<span class="grow">Use Splitwise? Connect it and your Splitwise bills come in by themselves.</span><a class="btn small" href="#settings" id="swGo">Connect</a>`}</div>
+    <div class="card"><h3>Friends</h3>
+      ${active.length ? active.map(row).join("") : `<div class="empty">No friends yet. Add one here, or turn on <b>Split with friends</b> when you add an expense.</div>`}
+      <form class="inline-form" id="addFriendForm"><input id="newFriendName" placeholder="Friend's name" maxlength="40" required><button class="btn primary">Add friend</button></form>
+    </div>
+    ${archived.length ? `<details class="card"><summary>Archived friends (${archived.length})</summary>${archived.map(row).join("")}</details>` : ""}
+    <p class="muted small-print">Splitting a bill: tap ＋, enter the full amount, turn on <b>Split with friends</b>. Your account goes down by what you paid; only your share counts as spending.</p>`;
+  $("#swGo")?.addEventListener("click", () => { S.scrollTo = "swCard"; });
+  $("#swSyncNow")?.addEventListener("click", (e) => swSync(e.target));
+  $("#addFriendForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try { await api("/api/friends", { method: "POST", body: { name: $("#newFriendName").value, color: PALETTE[d.friends.length % PALETTE.length] } }); toast("Friend added"); render(); }
+    catch (err) { toast(err.message); }
+  });
+  $$("[data-settle]", el).forEach((b) => b.addEventListener("click", (e) => { e.stopPropagation(); openSettle(d.friends.find((f) => f.id === +b.dataset.settle)); }));
+  $$(".friend-row", el).forEach((r) => {
+    const open = () => toggleFriend(el, d.friends.find((f) => f.id === +r.dataset.friend));
+    r.addEventListener("click", open); r.addEventListener("keydown", (e) => e.key === "Enter" && open());
+  });
+};
+async function toggleFriend(el, f) {
+  const box = $(`[data-detail="${f.id}"]`, el);
+  if (!box.hidden) { box.hidden = true; return; }
+  box.hidden = false; box.innerHTML = `<div class="muted">Loading…</div>`;
+  const d = await api(`/api/friends/${f.id}`);
+  const line = (t) => {
+    const their = t.their;
+    const what = t.type === "settle" ? (their < 0 ? `${esc(firstName(f.name))} paid you` : `you paid ${esc(firstName(f.name))}`)
+      : their > 0 ? `${esc(firstName(f.name))}'s part` : `${esc(firstName(f.name))} paid · your part`;
+    return `<div class="list-item hist" data-tx="${t.id}"><span class="muted td-date">${fmtDate(t.date)}</span><span class="grow">${esc(t.description || t.category || "Bill")}<br><small>${what}</small></span><b class="num ${their > 0 ? "pos" : "neg"}">${their > 0 ? "+" : "−"}${money(Math.abs(their))}</b></div>`;
+  };
+  box.innerHTML = `${d.items.length ? d.items.map(line).join("") : `<div class="muted">Nothing shared yet.</div>`}
+    ${f.opening_cents ? `<div class="list-item"><span class="grow"><small>Earlier balance (from Splitwise)</small></span><b class="num">${money(f.opening_cents)}</b></div>` : ""}
+    <div class="friend-actions"><button type="button" class="btn small" data-act="rename">Rename</button>
+      <button type="button" class="btn small" data-act="archive">${f.archived ? "Unarchive" : "Archive"}</button>
+      <button type="button" class="btn small danger" data-act="delete">Delete</button></div>`;
+  $$(".hist", box).forEach((r) => r.addEventListener("click", () => { const t = d.items.find((x) => x.id === +r.dataset.tx); if (t && t.type !== "settle") openTx(t); }));
+  $("[data-act=rename]", box).addEventListener("click", () => {
+    const a = $(".friend-actions", box);
+    a.innerHTML = `<form class="inline-form"><input value="${esc(f.name)}" maxlength="40" required><button class="btn small primary">Save</button></form>`;
+    const inp = $("input", a); inp.focus(); inp.select();
+    $("form", a).addEventListener("submit", async (e) => { e.preventDefault(); await api(`/api/friends/${f.id}`, { method: "PUT", body: { name: inp.value } }); toast("Renamed"); await loadMeta(); render(); });
+  });
+  $("[data-act=archive]", box).addEventListener("click", async () => { await api(`/api/friends/${f.id}`, { method: "PUT", body: { archived: !f.archived } }); toast(f.archived ? "Back in your list" : "Archived"); await loadMeta(); render(); });
+  $("[data-act=delete]", box).addEventListener("click", async () => {
+    if (!(await ask(`Delete ${f.name}? What they owe (or you owe them) is forgotten. Your own spending stays as it is.`))) return;
+    await api(`/api/friends/${f.id}`, { method: "DELETE" }); toast("Deleted"); await loadMeta(); render();
+  });
+}
+function swWhen(iso) { const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }); }
+async function swSync(btn) {
+  if (btn) { btn.disabled = true; btn.textContent = "Syncing…"; }
+  try {
+    const r = await api("/api/splitwise/sync", { method: "POST" });
+    toast(r.added || r.updated || r.removed ? `Splitwise: ${r.added} new, ${r.updated} changed, ${r.removed} removed` : "Splitwise: already up to date");
+  } catch (err) { toast(err.message); }
+  await loadMeta(); render();
+}
+
+/* ---------------------------------------------------------------- settle up dialog */
+const settleDlg = $("#settleDialog");
+let settleFriend = null, settleDir = "in";
+function setSettleDir(dir) {
+  settleDir = dir;
+  $$("#settleDir button").forEach((b) => b.classList.toggle("on", b.dataset.dir === dir));
+  $("#settleAccLabel").textContent = dir === "in" ? "Into account" : "From account";
+}
+$$("#settleDir button").forEach((b) => b.addEventListener("click", () => setSettleDir(b.dataset.dir)));
+function openSettle(f) {
+  settleFriend = f;
+  $("#settleTitle").textContent = `Settle up with ${f.name}`;
+  $("#settleInfo").textContent = f.balance > 0 ? `${f.name} owes you ${money(f.balance)}.` : f.balance < 0 ? `You owe ${f.name} ${money(-f.balance)}.` : "You're even.";
+  $$("#settleDialog .cur-sym").forEach((x) => (x.textContent = cur()));
+  setSettleDir(f.balance < 0 ? "out" : "in");
+  $("#settleAmount").value = f.balance ? centsStr(Math.abs(f.balance)) : "";
+  $("#settleDate").value = S.today;
+  $("#settleAccount").innerHTML = `<option value="">— not tracked —</option>` + S.accounts.map((a) => `<option value="${a.id}">${kindIcon(a.kind)} ${esc(a.name)}</option>`).join("");
+  $("#settleAccount").value = localStorageGet("ef-last-account") || S.accounts[0]?.id || "";
+  $("#settleNote").value = "";
+  settleDlg.showModal();
+}
+$("#settleForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const amount = toCents($("#settleAmount").value);
+  if (!amount) return toast("Enter an amount");
+  try {
+    await api(`/api/friends/${settleFriend.id}/settle`, { method: "POST", body: { amount: centsStr(amount), direction: settleDir, account_id: $("#settleAccount").value || null, date: $("#settleDate").value, description: $("#settleNote").value.trim() } });
+  } catch (err) { return toast(err.message); }
+  settleDlg.close(); toast("Settled up"); render();
+});
+
 V.settings = async (el) => {
   el.innerHTML = `<div class="grid half">
     <div class="card settings-card"><h3>General</h3><label>Currency symbol<input id="setCur" value="${esc(cur())}" maxlength="4" style="width:80px"></label>
@@ -923,6 +1058,7 @@ V.settings = async (el) => {
       </ol>
       <p class="muted"><b>Away from home?</b> Turn on Tailscale on your phone and use the number address above (not a .homelab name). On the <a href="#accounts">Accounts</a> page, set each card's <b>Name in Apple Wallet</b> so payments land in the right account.</p>
       <button type="button" class="btn" id="apTry">Try it with a sample payment</button></div>
+    ${swCard()}
     <div class="card settings-card"><h3>Notifications <small>shown under the 🔔 at the top right</small></h3>
       <div class="list-item"><label class="check grow"><input type="checkbox" data-set="alert_budget_on"> Budget warnings</label>
         <label class="inline-num">at <input type="number" min="1" max="100" data-set="alert_budget_pct" style="width:72px"> % used</label></div>
@@ -967,6 +1103,7 @@ V.settings = async (el) => {
   }));
   $("#apTry").addEventListener("click", () => openFromPayment({ amount: "$54.20", merchant: "PETRO-CANADA #0042", card: S.accounts.find((a) => a.kind === "credit")?.wallet_name || S.accounts.find((a) => a.kind === "credit")?.name || "Visa" }));
   $("#fabReset").addEventListener("click", () => { Fab.reset(); toast("＋ button moved back"); });
+  bindSwCard(el);
   $("#setCur").addEventListener("change", async (e) => { await api("/api/settings", { method: "PUT", body: { currency: e.target.value || "$" } }); await loadMeta(); toast("Saved"); });
   // restore from a backup file
   $("#restFile").addEventListener("change", async (e) => {
@@ -1001,11 +1138,160 @@ V.settings = async (el) => {
   });
 };
 
+function swCard() {
+  const on = S.settings.splitwise_connected === "1";
+  let last = "";
+  try { const r = JSON.parse(S.settings.splitwise_last_result || "null"); if (r) last = ` · ${r.friends} friends`; } catch { /* ignore */ }
+  const accOpts = S.accounts.map((a) => `<option value="${a.id}">${kindIcon(a.kind)} ${esc(a.name)}</option>`).join("");
+  return `<div class="card settings-card" id="swCard"><h3>Splitwise <small>your Splitwise bills come in by themselves</small></h3>
+    ${on ? `<div class="list-item"><span class="grow">🔗 Connected${S.settings.splitwise_user ? ` as <b>${esc(S.settings.splitwise_user)}</b>` : ""}<br><small>${S.settings.splitwise_last_sync ? `Last sync ${esc(swWhen(S.settings.splitwise_last_sync))}${last}` : "Not synced yet"}</small>${S.settings.splitwise_last_error ? `<br><small class="warn-text">${esc(S.settings.splitwise_last_error)}</small>` : ""}</span>
+        <button type="button" class="btn small primary" id="swSync">Sync now</button><button type="button" class="btn small" id="swOff">Disconnect</button></div>`
+    : `<p class="muted" style="margin-top:0">Get your personal API key from Splitwise (one time, on a computer):</p>
+      <ol class="steps"><li>Open <b>secure.splitwise.com/apps</b> and sign in.</li>
+        <li>Click <b>Register your application</b>. Name: <i>Easy Finance</i>, Homepage URL: <i>http://localhost</i>. Save.</li>
+        <li>Under <b>API keys</b>, click <b>Create API key</b> and copy it into the box below.</li></ol>`}
+    <label>${on ? "Change API key <small>(leave empty to keep " + esc(S.settings.splitwise_key_hint) + ")</small>" : "API key"}<input type="password" id="swKey" autocomplete="off" placeholder="${on ? "••••••••" : "Paste your Splitwise API key"}"></label>
+    <div class="row2"><label>Bills you paid come out of<select id="swAcc"><option value="">— no account —</option>${accOpts}</select></label>
+      <label>Bring in bills from<input type="date" id="swSince"></label></div>
+    ${on ? "" : `<button type="button" class="btn primary" id="swConnect">Connect &amp; sync</button>`}
+    <p class="muted small-print">Each Splitwise bill comes in once: what you paid leaves the account above, only your share counts as spending, and the rest shows on <a href="#friends">Friends</a>. Payments in Splitwise become settle-ups. Edits and deletes in Splitwise follow along. It syncs by itself when you open the app (at most once an hour). Your key stays on your server.</p></div>`;
+}
+function bindSwCard(el) {
+  const acc = $("#swAcc", el), since = $("#swSince", el), key = $("#swKey", el);
+  if (!acc) return;
+  acc.value = S.settings.splitwise_account_id || S.accounts.find((a) => a.kind === "credit")?.id || "";
+  since.value = S.settings.splitwise_since || `${S.today.slice(0, 4)}-01-01`;
+  const on = S.settings.splitwise_connected === "1";
+  const save = async (body) => { await api("/api/settings", { method: "PUT", body }); Object.assign(S.settings, body); };
+  if (on) {
+    acc.addEventListener("change", async () => { await save({ splitwise_account_id: acc.value }); toast("Saved. New Splitwise bills use this account."); });
+    since.addEventListener("change", async () => { if (!since.value) return; await save({ splitwise_since: since.value }); toast("Saved. The next sync goes back to this date."); });
+    key.addEventListener("change", async () => { if (!key.value.trim()) return; await save({ splitwise_key: key.value.trim() }); key.value = ""; toast("Key saved"); swSync($("#swSync", el)); });
+    $("#swSync", el).addEventListener("click", (e) => swSync(e.target));
+    $("#swOff", el).addEventListener("click", async () => {
+      if (!(await ask("Disconnect Splitwise? Bills already brought in stay (tagged “splitwise”). New ones stop coming in."))) return;
+      await api("/api/splitwise/disconnect", { method: "POST" }); toast("Disconnected"); await loadMeta(); render();
+    });
+  } else {
+    $("#swConnect", el).addEventListener("click", async (e) => {
+      if (!key.value.trim()) { key.focus(); return toast("Paste your API key first"); }
+      await save({ splitwise_key: key.value.trim(), splitwise_account_id: acc.value, splitwise_since: since.value || `${S.today.slice(0, 4)}-01-01` });
+      key.value = "";
+      swSync(e.target);
+    });
+  }
+}
+
 /* ---------------------------------------------------------------- quick add dialog */
 const txDlg = $("#txDialog");
 let txEditing = null, txType = "expense", txCat = null;
 
+const split = { on: false, payer: "", sel: new Map(), shareTouched: false, amtTouched: false };
+const txTotal = () => toCents($("#txAmount").value);
+function resetSplit(t) {
+  split.on = false; split.payer = ""; split.sel = new Map(); split.shareTouched = false; split.amtTouched = false;
+  $("#txShare").value = "";
+  if (t && t.type === "expense" && (t.share_cents != null || (t.splits || []).length)) {
+    split.on = true; split.shareTouched = split.amtTouched = true;
+    if (t.paid_by) split.payer = String(t.paid_by.friend_id);
+    else (t.splits || []).filter((x) => x.amount_cents > 0).forEach((x) => split.sel.set(x.friend_id, centsStr(x.amount_cents)));
+    $("#txShare").value = centsStr(t.share_cents ?? t.amount_cents);
+  }
+}
+function evenSplit() {
+  const total = txTotal();
+  if (split.payer) { $("#txShare").value = total ? centsStr(Math.round(total / 2)) : ""; return; }
+  const n = split.sel.size + 1, each = Math.floor(total / n);
+  [...split.sel.keys()].forEach((id) => split.sel.set(id, total ? centsStr(each) : ""));
+  $("#txShare").value = total ? centsStr(total - each * (n - 1)) : "";
+}
+function autoShare() {
+  if (split.payer || split.shareTouched) return;
+  const theirs = [...split.sel.values()].reduce((a, v) => a + toCents(v), 0);
+  $("#txShare").value = centsStr(Math.max(0, txTotal() - theirs));
+}
+function updateSplitSum() {
+  const box = $("#txSplitSum"), total = txTotal(), share = toCents($("#txShare").value);
+  if (!split.on || txType !== "expense") return;
+  if (split.payer) {
+    const who = esc(firstName(friendName(split.payer)));
+    box.className = "split-sum" + (share > total ? " bad" : "");
+    box.innerHTML = share > total ? `Your share is more than the total.` : `${who} paid ${money(total)} · you owe ${who} <b>${money(share)}</b> · nothing leaves your accounts`;
+    return;
+  }
+  const parts = [...split.sel.entries()].map(([id, v]) => [firstName(friendName(id)), toCents(v)]);
+  if (!parts.length) { box.className = "split-sum"; box.textContent = "Pick who you split with."; return; }
+  const sum = share + parts.reduce((a, [, c]) => a + c, 0), diff = total - sum;
+  box.className = "split-sum" + (diff ? " bad" : "");
+  box.innerHTML = diff ? `The shares add up to ${money(sum)}: ${diff > 0 ? money(diff) + " not split yet" : money(-diff) + " too much"}.`
+    : `${money(total)} = you <b>${money(share)}</b> + ${parts.map(([n, c]) => `${esc(n)} ${money(c)}`).join(" + ")}`;
+}
+async function addFriendInline() {
+  const inp = $("#txNewFriend"), name = inp.value.trim();
+  if (!name) return inp.focus();
+  try {
+    const r = await api("/api/friends", { method: "POST", body: { name, color: PALETTE[(S.friends || []).length % PALETTE.length] } });
+    S.friends = [...(S.friends || []), { id: r.id, name, archived: 0, color: PALETTE[(S.friends || []).length % PALETTE.length] }];
+    split.sel.set(r.id, "");
+    if (!split.amtTouched) evenSplit(); else autoShare();
+    renderSplit();
+  } catch (err) { toast(err.message); }
+}
+function renderSplit() {
+  const show = txType === "expense";
+  $("#txSplitWrap").hidden = !show;
+  $("#txAccount").disabled = false;
+  if (!show) return;
+  $("#txSplitOn").checked = split.on;
+  $("#txSplitBody").hidden = !split.on;
+  if (!split.on) { $("#txAccLabel").textContent = "Account"; return; }
+  const fr = activeFriends();
+  if (split.payer && !fr.some((f) => String(f.id) === split.payer)) split.payer = "";
+  $("#txPayer").innerHTML = `<option value="">Me</option>` + fr.map((f) => `<option value="${f.id}">${esc(f.name)}</option>`).join("");
+  $("#txPayer").value = split.payer;
+  const byFriend = !!split.payer;
+  $("#txMineBody").hidden = byFriend;
+  $("#txAccount").disabled = byFriend;
+  $("#txAccLabel").textContent = byFriend ? "Account (not used)" : "Account";
+  $("#txSplitEven").textContent = byFriend ? "Half" : "Split equally";
+  if (!byFriend) {
+    $("#txFriends").innerHTML = fr.map((f) => `<button type="button" data-f="${f.id}" class="${split.sel.has(f.id) ? "on" : ""}">${esc(f.name)}</button>`).join("") +
+      `<span class="chip-add"><input id="txNewFriend" placeholder="New friend…" maxlength="40" aria-label="New friend's name"><button type="button" class="btn small" id="txAddFriend">Add</button></span>`;
+    $$("#txFriends [data-f]").forEach((b) => b.addEventListener("click", () => {
+      const id = +b.dataset.f;
+      if (split.sel.has(id)) split.sel.delete(id); else split.sel.set(id, "");
+      if (!split.amtTouched) evenSplit(); else autoShare();
+      renderSplit();
+    }));
+    $("#txAddFriend").addEventListener("click", addFriendInline);
+    $("#txNewFriend").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addFriendInline(); } });
+    $("#txSplitRows").innerHTML = [...split.sel.entries()].map(([id, v]) => `<label class="split-row"><span>${esc(friendName(id))} <small>owes you</small></span><input inputmode="decimal" data-amt="${id}" value="${esc(v)}" placeholder="0.00"></label>`).join("");
+    $$("#txSplitRows [data-amt]").forEach((inp) => inp.addEventListener("input", () => { split.sel.set(+inp.dataset.amt, inp.value); split.amtTouched = true; autoShare(); updateSplitSum(); }));
+  }
+  updateSplitSum();
+}
+$("#txSplitOn").addEventListener("change", (e) => {
+  split.on = e.target.checked;
+  if (split.on && !split.amtTouched && !split.shareTouched) evenSplit();
+  renderSplit();
+});
+$("#txPayer").addEventListener("change", (e) => {
+  split.payer = e.target.value; split.shareTouched = false;
+  if (split.payer) evenSplit(); else if (!split.amtTouched) evenSplit(); else autoShare();
+  renderSplit();
+});
+$("#txShare").addEventListener("input", () => { split.shareTouched = true; updateSplitSum(); });
+$("#txSplitEven").addEventListener("click", () => { split.amtTouched = false; split.shareTouched = false; evenSplit(); renderSplit(); });
+$("#txAmount").addEventListener("input", () => {
+  if (!split.on) return;
+  if (split.payer) { if (!split.shareTouched) evenSplit(); }
+  else if (!split.amtTouched && !split.shareTouched) { evenSplit(); renderSplit(); return; }
+  else autoShare();
+  updateSplitSum();
+});
+
 function renderTxCats() {
+  renderSplit();
   const transfer = txType === "transfer";
   $("#txCats").hidden = transfer; $("#txToWrap").hidden = !transfer;
   $("#txAccLabel").textContent = transfer ? "From account" : "Account";
@@ -1045,6 +1331,8 @@ function openTx(t = null) {
   $("#txDelete").hidden = !t;
   $("#txSaveAnother").hidden = !!t;
   $("#txSource").hidden = true;
+  resetSplit(t);
+  if (t?.splitwise_id) { $("#txSource").innerHTML = `<div><b>From Splitwise</b> <small>· changes made in Splitwise will replace edits made here</small></div>`; $("#txSource").hidden = false; }
   renderTxCats();
   txDlg.showModal();
   setTimeout(() => $("#txAmount").focus(), 30);
@@ -1060,13 +1348,26 @@ async function saveTx(keepOpen) {
     if ($("#txAccount").value === $("#txTo").value) return toast("Pick two different accounts");
   } else if (!txCat) return toast("Pick a category");
   const body = { type: txType, amount: amount.replace(/[^0-9.\-]/g, ""), category_id: txType === "transfer" ? null : txCat, to_account_id: txType === "transfer" ? $("#txTo").value : null, date: $("#txDate").value, account_id: $("#txAccount").value || null, description: $("#txDesc").value, tags: $("#txTags").value };
+  if (txType === "expense" && split.on) {
+    const total = toCents(amount), share = toCents($("#txShare").value);
+    if (split.payer) {
+      if (share > total) return toast("Your share can't be more than the total");
+      Object.assign(body, { paid_by: +split.payer, share: centsStr(share), account_id: null });
+    } else {
+      const parts = [...split.sel.entries()].map(([id, v]) => ({ friend_id: id, amount: centsStr(toCents(v)) })).filter((x) => toCents(x.amount));
+      if (!parts.length) return toast("Pick who you split with, or turn Split off");
+      const sum = share + parts.reduce((a, x) => a + toCents(x.amount), 0);
+      if (sum !== total) return toast(`The shares add up to ${money(sum)}, not ${money(total)}`);
+      Object.assign(body, { splits: parts, share: centsStr(share) });
+    }
+  }
   try {
     if (txEditing) await api(`/api/transactions/${txEditing.id}`, { method: "PUT", body });
     else await api("/api/transactions", { method: "POST", body });
   } catch (e) { return toast(e.message); }
-  localStorageSet("ef-last-account", body.account_id || "");
+  if (body.account_id) localStorageSet("ef-last-account", body.account_id);
   toast(txEditing ? "Updated" : `${{ income: "Income", expense: "Expense", transfer: "Transfer" }[txType]} added`);
-  if (keepOpen) { $("#txAmount").value = ""; $("#txDesc").value = ""; $("#txAmount").focus(); }
+  if (keepOpen) { $("#txAmount").value = ""; $("#txDesc").value = ""; resetSplit(null); renderSplit(); $("#txAmount").focus(); }
   else txDlg.close();
   render();
 }
@@ -1236,7 +1537,7 @@ async function loadMeta() {
   $("#firstTab")?.addEventListener("click", (e) => { e.preventDefault(); openTab(); });
   markNav();
 }
-const TITLES = { dashboard: "Dashboard", transactions: "Transactions", budgets: "Budgets", categories: "Categories", accounts: "Accounts", wealth: "Net Worth", recurring: "Recurring", goals: "Savings Goals", reports: "Yearly Report", settings: "Settings" };
+const TITLES = { dashboard: "Dashboard", transactions: "Transactions", budgets: "Budgets", categories: "Categories", accounts: "Accounts", friends: "Friends & Splits", wealth: "Net Worth", recurring: "Recurring", goals: "Savings Goals", reports: "Yearly Report", settings: "Settings" };
 function parseRoute() {
   const h = location.hash.replace(/^#\/?/, "");
   const m = h.match(/^tab-(\d+)$/);
@@ -1253,7 +1554,7 @@ async function render() {
   const seq = ++renderSeq;
   $("#pageTitle").textContent = TITLES[S.route] || "";
   $("#monthLabel").textContent = innerWidth < 760 ? (() => { const [y, m] = S.month.split("-").map(Number); return new Date(y, m - 1, 1).toLocaleString(undefined, { month: "short", year: "numeric" }); })() : monthName(S.month);
-  $("#monthPicker").style.visibility = ["recurring", "goals", "reports", "settings"].includes(S.route) ? "hidden" : "visible";
+  $("#monthPicker").style.visibility = ["recurring", "goals", "reports", "settings", "friends"].includes(S.route) ? "hidden" : "visible";
   const el = document.createElement("div");
   const view = $("#view");
   // swap in the new page right away (so lookups by id only ever find the new page),
@@ -1263,6 +1564,7 @@ async function render() {
   try {
     await V[S.route](el, S.routeArg);
     if (seq !== renderSeq) return;
+    if (S.scrollTo && $("#" + S.scrollTo)) { $("#" + S.scrollTo).scrollIntoView({ block: "start" }); S.scrollTo = null; }
   } catch (e) {
     if (seq === renderSeq) view.innerHTML = `<div class="card empty">Something went wrong: ${esc(e.message)}</div>`;
   }

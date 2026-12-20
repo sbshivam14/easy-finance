@@ -29,6 +29,7 @@
       <a href="#categories" data-view="categories"><span>🏷️</span>Categories</a>
       <a href="#wealth" data-view="wealth"><span>💰</span>Net Worth</a>
       <a href="#accounts" data-view="accounts"><span>💳</span>Accounts</a>
+      <a href="#friends" data-view="friends"><span>🤝</span>Friends &amp; Splits</a>
       <a href="#recurring" data-view="recurring"><span>🔁</span>Recurring</a>
       <a href="#goals" data-view="goals"><span>🏦</span>Savings Goals</a>
       <a href="#reports" data-view="reports"><span>📅</span>Yearly Report</a>
@@ -95,6 +96,22 @@
       <label>Date<input type="date" id="txDate" required></label>
       <label><span id="txAccLabel">Account</span><select id="txAccount"></select></label>
     </div>
+    <div class="split-box" id="txSplitWrap">
+      <label class="switch-row"><input type="checkbox" id="txSplitOn"><span><b>Split with friends</b> <small id="txSplitHint">only your share counts as spending</small></span></label>
+      <div id="txSplitBody" hidden>
+        <label>Who paid?<select id="txPayer"></select></label>
+        <div id="txMineBody">
+          <div class="split-label">Split with <small>(tap to add)</small></div>
+          <div class="chips" id="txFriends"></div>
+          <div id="txSplitRows"></div>
+        </div>
+        <div class="split-share">
+          <label>Your share<input id="txShare" inputmode="decimal" placeholder="0.00"></label>
+          <button type="button" class="btn small" id="txSplitEven">Split equally</button>
+        </div>
+        <div class="split-sum" id="txSplitSum"></div>
+      </div>
+    </div>
     <label id="txToWrap" hidden>To account <small>(e.g. paying off a credit card from chequing)</small><select id="txTo"></select></label>
     <label>Note<input id="txDesc" placeholder="e.g. Costco run"></label>
     <label>Tags <small>(comma separated, optional)</small><input id="txTags" placeholder="e.g. vacation, work"></label>
@@ -104,6 +121,27 @@
       <button type="button" class="btn" id="txSaveAnother">Save &amp; add another</button>
       <button type="submit" class="btn primary" id="txSave">Save</button>
     </div>
+  </form>
+</dialog>
+
+<!-- Settle up with a friend -->
+<dialog id="settleDialog" class="sheet">
+  <form method="dialog" id="settleForm" autocomplete="off">
+    <div class="grabber" aria-hidden="true"></div>
+    <div class="dlg-head"><h2 id="settleTitle">Settle up</h2><button type="button" class="icon-btn" data-close>✕</button></div>
+    <p class="muted" id="settleInfo"></p>
+    <div class="seg" id="settleDir">
+      <button type="button" data-dir="in" class="on">They paid me</button>
+      <button type="button" data-dir="out">I paid them</button>
+    </div>
+    <label class="amount-wrap"><span class="cur-sym">$</span><input id="settleAmount" inputmode="decimal" placeholder="0.00" required></label>
+    <div class="row2">
+      <label>Date<input type="date" id="settleDate" required></label>
+      <label><span id="settleAccLabel">Into account</span><select id="settleAccount"></select></label>
+    </div>
+    <label>Note <small>(optional)</small><input id="settleNote" placeholder="e.g. e-Transfer"></label>
+    <p class="muted small-print">A settle-up moves money in or out of the account, but it isn't counted as income or spending.</p>
+    <div class="dlg-foot"><span class="grow"></span><button type="submit" class="btn primary">Save</button></div>
   </form>
 </dialog>
 
