@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Easy Finance">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/static/icon-180.png">
+<title>Easy Finance</title>
+<meta name="claude:search" content="Easy Finance is a self-hosted personal finance tracker with a black and green dark theme. You add income and expenses with categories, then see a dashboard of earnings versus expenses, the difference left over, budgets, recurring bills, savings goals, custom tabs and a yearly report, all with charts. Similar to a budgeting app or expense tracker.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23000'/><path d='M7 22l6-7 5 4 7-9' stroke='%2322c55e' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" width="30" height="30"><rect width="32" height="32" rx="8" fill="#0f1a12"/><path d="M7 22l6-7 5 4 7-9" stroke="#22c55e" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>Easy<b>Finance</b></span>
+    </div>
+    <nav id="nav">
+      <a href="#dashboard" data-view="dashboard"><span>📊</span>Dashboard</a>
+      <a href="#transactions" data-view="transactions"><span>🧾</span>Transactions</a>
+      <a href="#budgets" data-view="budgets"><span>🎯</span>Budgets</a>
+      <a href="#categories" data-view="categories"><span>🏷️</span>Categories</a>
+      <a href="#wealth" data-view="wealth"><span>💰</span>Net Worth</a>
+      <a href="#accounts" data-view="accounts"><span>💳</span>Accounts</a>
+      <a href="#recurring" data-view="recurring"><span>🔁</span>Recurring</a>
+      <a href="#goals" data-view="goals"><span>🏦</span>Savings Goals</a>
+      <a href="#reports" data-view="reports"><span>📅</span>Yearly Report</a>
+    </nav>
+    <div class="nav-title">My Tabs <button class="link" id="addTabBtn" title="Add a custom tab">＋</button></div>
+    <nav id="tabNav"></nav>
+    <nav class="bottom-nav">
+      <a href="#settings" data-view="settings"><span>⚙️</span>Settings</a>
+    </nav>
+  </aside>
+
+  <main>
+    <header class="topbar">
+      <button class="icon-btn menu-btn" id="menuBtn" aria-label="Menu">☰</button>
+      <h1 id="pageTitle">Dashboard</h1>
+      <div class="month-picker" id="monthPicker">
+        <button class="icon-btn" id="prevMonth" aria-label="Previous month">‹</button>
+        <span id="monthLabel"></span>
+        <button class="icon-btn" id="nextMonth" aria-label="Next month">›</button>
+      </div>
+      <button class="bell" id="bellBtn" aria-label="Notifications" title="Notifications">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M6 10a6 6 0 1 1 12 0c0 4 1.5 5.5 2 6H4c.5-.5 2-2 2-6Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M10 19a2 2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <span class="badge" id="bellBadge" hidden>0</span>
+      </button>
+    </header>
+    <section id="view"></section>
+  </main>
+</div>
+
+<!-- Floating add button (drag it to move it) -->
+<button id="fab" class="fab" aria-label="Add a transaction" title="Add a transaction (N). Drag to move.">
+  <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>
+</button>
+
+<!-- Phone tab bar -->
+<nav class="tabbar" id="tabbar" aria-label="Main">
+  <a href="#dashboard" data-view="dashboard"><span>📊</span>Home</a>
+  <a href="#transactions" data-view="transactions"><span>🧾</span>Activity</a>
+  <a href="#wealth" data-view="wealth"><span>💰</span>Wealth</a>
+  <a href="#budgets" data-view="budgets"><span>🎯</span>Budgets</a>
+  <button type="button" id="moreBtn"><span>☰</span>More</button>
+</nav>
+<div class="scrim" id="scrim" hidden></div>
+
+<!-- Quick add / edit transaction -->
+<dialog id="txDialog" class="sheet">
+  <form method="dialog" id="txForm" autocomplete="off">
+    <div class="grabber" aria-hidden="true"></div>
+    <div class="dlg-head">
+      <div class="seg" id="txType">
+        <button type="button" data-type="expense" class="on">Expense</button>
+        <button type="button" data-type="income">Income</button>
+        <button type="button" data-type="transfer">Transfer</button>
+      </div>
+      <button type="button" class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="pay-banner" id="txSource" hidden></div>
+    <label class="amount-wrap"><span id="curSym">$</span>
+      <input id="txAmount" inputmode="decimal" placeholder="0.00" required>
+    </label>
+    <div class="cat-grid" id="txCats"></div>
+    <div class="chips sub-chips" id="txSubs" hidden></div>
+    <div class="row2">
+      <label>Date<input type="date" id="txDate" required></label>
+      <label><span id="txAccLabel">Account</span><select id="txAccount"></select></label>
+    </div>
+    <label id="txToWrap" hidden>To account <small>(e.g. paying off a credit card from chequing)</small><select id="txTo"></select></label>
+    <label>Note<input id="txDesc" placeholder="e.g. Costco run"></label>
+    <label>Tags <small>(comma separated, optional)</small><input id="txTags" placeholder="e.g. vacation, work"></label>
+    <div class="dlg-foot">
+      <button type="button" class="btn danger" id="txDelete" hidden>Delete</button>
+      <span class="grow"></span>
+      <button type="button" class="btn" id="txSaveAnother">Save &amp; add another</button>
+      <button type="submit" class="btn primary" id="txSave">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Custom tab editor -->
+<dialog id="tabDialog" class="sheet">
+  <form method="dialog" id="tabForm" autocomplete="off">
+    <div class="dlg-head"><h2 id="tabDlgTitle">New tab</h2><button type="button" class="icon-btn" data-close>✕</button></div>
+    <p class="muted">A tab is your own page that shows only the transactions you pick, e.g. “Car” (picks all its sub-categories) or “Vacation” (tag: vacation).</p>
+    <div class="row2">
+      <label>Name<input id="tabName" required placeholder="e.g. Car"></label>
+      <label>Icon<input id="tabIcon" maxlength="4" placeholder="🚗"></label>
+    </div>
+    <div class="row2">
+      <label>Show<select id="tabType"><option value="">Income &amp; expenses</option><option value="expense">Expenses only</option><option value="income">Income only</option></select></label>
+      <label>Monthly budget <small>(optional)</small><input id="tabBudget" inputmode="decimal" placeholder="0.00"></label>
+    </div>
+    <label>Categories <small>(none selected = all)</small></label>
+    <div class="chips" id="tabCats"></div>
+    <label>Accounts <small>(none selected = all)</small></label>
+    <div class="chips" id="tabAccs"></div>
+    <div class="row2">
+      <label>Tag<input id="tabTag" placeholder="e.g. vacation"></label>
+      <label>Note contains<input id="tabQ" placeholder="e.g. uber"></label>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="btn danger" id="tabDelete" hidden>Delete tab</button>
+      <span class="grow"></span>
+      <button type="submit" class="btn primary">Save tab</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Add / edit an asset or debt -->
+<dialog id="holdDialog" class="sheet">
+  <form method="dialog" id="holdForm" autocomplete="off">
+    <div class="grabber" aria-hidden="true"></div>
+    <div class="dlg-head"><h2 id="holdTitle">Add an asset</h2><button type="button" class="icon-btn" data-close>✕</button></div>
+    <label>What is it?<select id="hKind"></select></label>
+    <label>Name<input id="hName" required placeholder="e.g. Wealthsimple TFSA"></label>
+    <label class="check"><input type="checkbox" id="hByQty"> Track by quantity × price <small>(e.g. grams of gold, number of shares)</small></label>
+    <div class="row2 h-qty"><label>Quantity<input id="hQty" inputmode="decimal" placeholder="e.g. 50"></label>
+      <label>Unit<select id="hUnit"><option value="g">grams (g)</option><option value="oz">troy ounces (oz)</option><option value="kg">kilograms (kg)</option><option value="tola">tola</option><option value="shares">shares</option><option value="units">units</option></select></label></div>
+    <label class="h-qty"><span>Price per <b id="hUnitName">g</b> today</span><input id="hPrice" inputmode="decimal" placeholder="0.00"></label>
+    <label class="h-val"><span id="hValLabel">Current value</span><input id="hValue" inputmode="decimal" placeholder="0.00"></label>
+    <label class="h-cost">Amount you put in <small>(optional, shows your gain or loss)</small><input id="hCost" inputmode="decimal" placeholder="0.00"></label>
+    <label>Note <small>(optional)</small><input id="hNote" placeholder="e.g. 24k bars in safe"></label>
+    <p class="muted" id="hPreview" style="margin:0 0 8px"></p>
+    <div class="dlg-foot">
+      <button type="button" class="btn danger" id="hDelete" hidden>Delete</button>
+      <span class="grow"></span>
+      <button type="submit" class="btn primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Notifications -->
+<dialog id="alertDialog" class="sheet alerts-panel">
+  <div class="grabber" aria-hidden="true"></div>
+  <div class="dlg-head"><h2>Notifications</h2>
+    <div style="display:flex;gap:6px;align-items:center"><button type="button" class="btn small" id="alertsClear">Clear all</button><a href="#settings" class="icon-btn" id="alertsSettings" title="Notification settings" style="display:grid;place-items:center">⚙️</a><button type="button" class="icon-btn" data-close>✕</button></div></div>
+  <div id="alertList"></div>
+</dialog>
+
+<!-- Confirm box -->
+<dialog id="askDialog" style="width:min(400px,calc(100vw - 24px))">
+  <p id="askMsg" style="margin:4px 0 18px;font-size:15px"></p>
+  <div class="dlg-foot"><span class="grow"></span><button type="button" class="btn" id="askNo">Cancel</button><button type="button" class="btn primary" id="askYes">Yes, delete</button></div>
+</dialog>
+
+<div id="tooltip" class="tooltip" hidden></div>
+<div id="toast" class="toast" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
