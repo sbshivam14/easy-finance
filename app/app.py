@@ -10,7 +10,11 @@ import re
 import shutil
 import sqlite3
 import tempfile
-from datetime import date, datetime, timedelta
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from flask import Flask, Response, g, jsonify, request, send_file, send_from_directory
@@ -40,7 +44,7 @@ KEEP_SAFETY_COPIES = 5
 TX_TABLE = """CREATE TABLE IF NOT EXISTS transactions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   date TEXT NOT NULL,
-  type TEXT NOT NULL CHECK (type IN ('expense','income','transfer')),
+  type TEXT NOT NULL CHECK (type IN ('expense','income','transfer','settle')),
   amount_cents INTEGER NOT NULL,
   category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
   account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
@@ -48,8 +52,31 @@ TX_TABLE = """CREATE TABLE IF NOT EXISTS transactions (
   tags TEXT DEFAULT '',
   recurring_id INTEGER,
   created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-  to_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL
+  to_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+  share_cents INTEGER,
+  splitwise_id TEXT
 );"""
+
+# Friends you split bills with. A transaction's split rows say, per friend, how much of it they
+# owe you (positive) or you owe them (negative). A friend's balance is the sum of their rows.
+FRIENDS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS friends (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  color TEXT DEFAULT '#22c55e',
+  splitwise_id TEXT,
+  opening_cents INTEGER DEFAULT 0,
+  archived INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tx_splits (
+  tx_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+  friend_id INTEGER NOT NULL REFERENCES friends(id) ON DELETE CASCADE,
+  amount_cents INTEGER NOT NULL,
+  PRIMARY KEY (tx_id, friend_id)
+);
+CREATE INDEX IF NOT EXISTS idx_splits_friend ON tx_splits(friend_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_splitwise ON transactions(splitwise_id) WHERE splitwise_id IS NOT NULL;
+"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS categories (
@@ -203,15 +230,20 @@ def migrate(db):
     if "parent_id" not in cols("categories"):
         db.execute("ALTER TABLE categories ADD COLUMN parent_id INTEGER")
     tx_sql = db.execute("SELECT sql FROM sqlite_master WHERE name='transactions'").fetchone()[0]
-    if "'transfer'" not in tx_sql:  # rebuild to allow transfers (SQLite can't alter a CHECK)
+    if "'settle'" not in tx_sql:  # rebuild to allow new types (SQLite can't alter a CHECK)
+        keep = ",".join(c for c in ("id", "date", "type", "amount_cents", "category_id", "account_id",
+                                    "description", "tags", "recurring_id", "created_at", "to_account_id",
+                                    "share_cents", "splitwise_id") if c in cols("transactions"))
+        db.commit()
+        db.execute("PRAGMA legacy_alter_table=ON")  # don't repoint other tables at the old copy
         db.execute("ALTER TABLE transactions RENAME TO transactions_old")
         db.executescript(TX_TABLE)
         db.executescript(
-            "INSERT INTO transactions(id,date,type,amount_cents,category_id,account_id,description,"
-            "tags,recurring_id,created_at) SELECT id,date,type,amount_cents,category_id,account_id,"
-            "description,tags,recurring_id,created_at FROM transactions_old;"
+            f"INSERT INTO transactions({keep}) SELECT {keep} FROM transactions_old;"
             "DROP TABLE transactions_old;"
             "CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(date);")
+        db.execute("PRAGMA legacy_alter_table=OFF")
+    db.executescript(FRIENDS_SCHEMA)
     ac = cols("accounts")
     if "limit_cents" not in ac:
         db.execute("ALTER TABLE accounts ADD COLUMN limit_cents INTEGER DEFAULT 0")
@@ -336,7 +368,7 @@ def next_dates(r, after, until):
 def build_filter(f, alias="t"):
     """Turn a tab/transaction filter dict into a SQL WHERE fragment."""
     where, args = [], []
-    if f.get("type") in ("expense", "income", "transfer"):
+    if f.get("type") in ("expense", "income", "transfer", "settle"):
         where.append(f"{alias}.type = ?")
         args.append(f["type"])
     cats = [int(c) for c in f.get("category_ids") or []]
@@ -359,6 +391,15 @@ def build_filter(f, alias="t"):
     return where, args
 
 
+def amt(a="t."):
+    """What a transaction counts as in reports: for a split expense only your share."""
+    return (f"(CASE WHEN {a}type='expense' THEN COALESCE({a}share_cents,{a}amount_cents)"
+            f" ELSE {a}amount_cents END)")
+
+
+# only these count as earning or spending (transfers and settle-ups just move money)
+REAL = "IN ('expense','income')"
+
 # join that maps each transaction to its main (top-level) category as "c"
 ROLLUP_JOIN = (" LEFT JOIN categories sc ON sc.id=t.category_id"
                " LEFT JOIN categories c ON c.id=COALESCE(sc.parent_id, sc.id)")
@@ -373,8 +414,8 @@ def summarize(db, month, flt=None):
     def totals(m):
         r = db.execute(
             "SELECT COALESCE(SUM(CASE WHEN type='income' THEN amount_cents END),0) inc,"
-            " COALESCE(SUM(CASE WHEN type='expense' THEN amount_cents END),0) exp,"
-            " COUNT(CASE WHEN type!='transfer' THEN 1 END) n FROM transactions t WHERE substr(date,1,7)=?" + base,
+            " COALESCE(SUM(CASE WHEN type='expense' THEN " + amt() + " END),0) exp,"
+            " COUNT(CASE WHEN type " + REAL + " THEN 1 END) n FROM transactions t WHERE substr(date,1,7)=?" + base,
             [m] + a,
         ).fetchone()
         return {"income": r["inc"], "expense": r["exp"], "net": r["inc"] - r["exp"], "count": r["n"]}
@@ -385,14 +426,14 @@ def summarize(db, month, flt=None):
     by_cat = rows(db.execute(
         "SELECT t.type, c.id, COALESCE(c.name,'Uncategorized') name, COALESCE(c.icon,'') icon,"
         " COALESCE(c.color,'#6b7280') color, COALESCE(c.budget_cents,0) budget_cents,"
-        " SUM(t.amount_cents) total FROM transactions t" + ROLLUP_JOIN +
-        " WHERE substr(t.date,1,7)=? AND t.type!='transfer'" + base + " GROUP BY t.type, c.id ORDER BY total DESC",
+        " SUM(" + amt() + ") total FROM transactions t" + ROLLUP_JOIN +
+        " WHERE substr(t.date,1,7)=? AND t.type " + REAL + base + " GROUP BY t.type, c.id ORDER BY total DESC",
         [month] + a,
     ))
 
     daily_rows = db.execute(
-        "SELECT CAST(substr(date,9,2) AS INTEGER) d, type, SUM(amount_cents) s FROM transactions t"
-        " WHERE substr(date,1,7)=? AND type!='transfer'" + base + " GROUP BY d, type",
+        "SELECT CAST(substr(date,9,2) AS INTEGER) d, type, SUM(" + amt() + ") s FROM transactions t"
+        " WHERE substr(date,1,7)=? AND type " + REAL + base + " GROUP BY d, type",
         [month] + a,
     ).fetchall()
     n_days = days_in_month(month)
@@ -402,8 +443,8 @@ def summarize(db, month, flt=None):
 
     trend_months = months_back(month, 12)
     trend_rows = db.execute(
-        "SELECT substr(date,1,7) m, type, SUM(amount_cents) s FROM transactions t"
-        " WHERE substr(date,1,7) BETWEEN ? AND ? AND type!='transfer'" + base + " GROUP BY m, type",
+        "SELECT substr(date,1,7) m, type, SUM(" + amt() + ") s FROM transactions t"
+        " WHERE substr(date,1,7) BETWEEN ? AND ? AND type " + REAL + base + " GROUP BY m, type",
         [trend_months[0], trend_months[-1]] + a,
     ).fetchall()
     tmap = {m: {"month": m, "income": 0, "expense": 0} for m in trend_months}
@@ -442,7 +483,26 @@ def list_transactions(db, flt, month=None, date_from=None, date_to=None, limit=2
         + (" WHERE " + " AND ".join(w) if w else "")
         + " ORDER BY t.date DESC, t.id DESC LIMIT ?"
     )
-    return rows(db.execute(sql, a + [limit]))
+    return attach_splits(db, rows(db.execute(sql, a + [limit])))
+
+
+def attach_splits(db, items):
+    """Add each transaction's split rows (friend, amount) and, for bills a friend paid, who paid."""
+    ids = [t["id"] for t in items]
+    by_tx = {}
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        for r in db.execute(
+                "SELECT s.tx_id, s.friend_id, s.amount_cents, f.name FROM tx_splits s"
+                " JOIN friends f ON f.id=s.friend_id WHERE s.tx_id IN (" + ",".join("?" * len(chunk)) + ")"
+                " ORDER BY f.name", chunk):
+            by_tx.setdefault(r["tx_id"], []).append(
+                {"friend_id": r["friend_id"], "name": r["name"], "amount_cents": r["amount_cents"]})
+    for t in items:
+        t["splits"] = by_tx.get(t["id"], [])
+        payer = [x for x in t["splits"] if x["amount_cents"] < 0]
+        t["paid_by"] = payer[0] if t["type"] == "expense" and not t["account_id"] and payer else None
+    return items
 
 
 # ---------------------------------------------------------------- auth
@@ -494,9 +554,19 @@ def bootstrap():
         "categories": rows(db.execute("SELECT * FROM categories ORDER BY type, sort, name")),
         "accounts": rows(db.execute("SELECT * FROM accounts ORDER BY sort, id")),
         "tabs": tabs,
-        "settings": {r["key"]: r["value"] for r in db.execute("SELECT * FROM settings")},
+        "settings": public_settings(db),
+        "friends": rows(db.execute("SELECT id, name, color, archived, splitwise_id FROM friends ORDER BY name")),
         "today": local_today().isoformat(),
     })
+
+
+def public_settings(db):
+    out = {r["key"]: r["value"] for r in db.execute("SELECT * FROM settings")}
+    key = out.pop(SW_KEY, "")
+    out["splitwise_connected"] = "1" if key else ""
+    out["splitwise_key_hint"] = ("••••" + key[-4:]) if key else ""
+    maybe_auto_sync(key, out.get("splitwise_last_sync", ""))
+    return out
 
 
 @app.get("/api/dashboard")
@@ -509,6 +579,7 @@ def dashboard():
     data["accounts"] = account_stats(db, month)
     data["wealth"] = wealth_summary(db, month)
     data["budgets"] = [c for c in category_spending(db, month, "expense") if c["budget_cents"] > 0]
+    data["friends"] = friends_summary(db)
     # upcoming recurring items until the end of this month
     today = local_today()
     end = date.fromisoformat(f"{month_of(today)}-{days_in_month(month_of(today)):02d}")
@@ -536,8 +607,8 @@ def trend_buckets(db, month, rng):
         start = start.replace(month=(start.month - 1) // 3 * 3 + 1)
     daily = {}
     for r in db.execute(
-            "SELECT date, type, SUM(amount_cents) s FROM transactions WHERE date BETWEEN ? AND ?"
-            " AND type!='transfer' GROUP BY date, type", (start.isoformat(), end.isoformat())):
+            "SELECT date, type, SUM(" + amt("") + ") s FROM transactions WHERE date BETWEEN ? AND ?"
+            " AND type " + REAL + " GROUP BY date, type", (start.isoformat(), end.isoformat())):
         daily.setdefault(r["date"], {"income": 0, "expense": 0})[r["type"]] = r["s"]
 
     def key(d):
@@ -735,7 +806,8 @@ def get_transactions():
     items = list_transactions(db, flt, month=month, date_from=args.get("from"),
                               date_to=args.get("to"))
     inc = sum(i["amount_cents"] for i in items if i["type"] == "income")
-    exp = sum(i["amount_cents"] for i in items if i["type"] == "expense")
+    exp = sum(i["share_cents"] if i["share_cents"] is not None else i["amount_cents"]
+              for i in items if i["type"] == "expense")
     return jsonify({"items": items, "income": inc, "expense": exp})
 
 
@@ -760,13 +832,13 @@ def year_report():
     months = [f"{y}-{m:02d}" for m in range(1, 13)]
     out = {m: {"month": m, "income": 0, "expense": 0} for m in months}
     for r in db.execute(
-            "SELECT substr(date,1,7) m, type, SUM(amount_cents) s FROM transactions"
-            " WHERE substr(date,1,4)=? AND type!='transfer' GROUP BY m, type", (y,)):
+            "SELECT substr(date,1,7) m, type, SUM(" + amt("") + ") s FROM transactions"
+            " WHERE substr(date,1,4)=? AND type " + REAL + " GROUP BY m, type", (y,)):
         out[r["m"]][r["type"]] = r["s"]
     cats = rows(db.execute(
         "SELECT t.type, COALESCE(c.name,'Uncategorized') name, COALESCE(c.icon,'') icon,"
-        " COALESCE(c.color,'#6b7280') color, SUM(t.amount_cents) total FROM transactions t"
-        + ROLLUP_JOIN + " WHERE substr(t.date,1,4)=? AND t.type!='transfer'"
+        " COALESCE(c.color,'#6b7280') color, SUM(" + amt() + ") total FROM transactions t"
+        + ROLLUP_JOIN + " WHERE substr(t.date,1,4)=? AND t.type " + REAL +
         " GROUP BY t.type, c.id ORDER BY total DESC", (y,)))
     return jsonify({"year": y, "months": [dict(v, net=v["income"] - v["expense"]) for v in out.values()],
                     "categories": cats})
@@ -776,9 +848,9 @@ def category_spending(db, month, type_=None):
     """Each category with what was spent/earned in it this month (own) and with its subs (total)."""
     return rows(db.execute(
         "SELECT c.*,"
-        " COALESCE((SELECT SUM(amount_cents) FROM transactions t WHERE t.category_id=c.id"
+        " COALESCE((SELECT SUM(" + amt() + ") FROM transactions t WHERE t.category_id=c.id"
         "   AND substr(t.date,1,7)=?),0) own,"
-        " COALESCE((SELECT SUM(amount_cents) FROM transactions t WHERE (t.category_id=c.id OR"
+        " COALESCE((SELECT SUM(" + amt() + ") FROM transactions t WHERE (t.category_id=c.id OR"
         "   t.category_id IN (SELECT id FROM categories s WHERE s.parent_id=c.id))"
         "   AND substr(t.date,1,7)=?),0) spent,"
         " (SELECT COUNT(*) FROM transactions t WHERE t.category_id=c.id) uses"
@@ -819,8 +891,8 @@ def balances_at(db, day):
     """Every account's balance at the end of `day` (ISO date)."""
     return {r["id"]: r for r in rows(db.execute(
         "SELECT a.id, a.kind, a.name, a.opening_cents"
-        " + COALESCE((SELECT SUM(CASE WHEN t.type='income' THEN t.amount_cents ELSE -t.amount_cents END)"
-        "   FROM transactions t WHERE t.account_id=a.id AND t.date<=?),0)"
+        " + COALESCE((SELECT SUM(CASE WHEN t.type IN ('income','settle') THEN t.amount_cents"
+        "   ELSE -t.amount_cents END) FROM transactions t WHERE t.account_id=a.id AND t.date<=?),0)"
         " + COALESCE((SELECT SUM(amount_cents) FROM transactions t WHERE t.type='transfer'"
         "   AND t.to_account_id=a.id AND t.date<=?),0) balance FROM accounts a", (day, day)))}
 
@@ -911,7 +983,7 @@ def update_holding_value(hid):
 def account_stats(db, month):
     """Each account with its all-time balance and this month's money in/out."""
     return rows(db.execute(
-        "SELECT a.*, a.opening_cents + COALESCE((SELECT SUM(CASE WHEN t.type='income'"
+        "SELECT a.*, a.opening_cents + COALESCE((SELECT SUM(CASE WHEN t.type IN ('income','settle')"
         "   THEN t.amount_cents ELSE -t.amount_cents END) FROM transactions t WHERE t.account_id=a.id),0)"
         " + COALESCE((SELECT SUM(amount_cents) FROM transactions t WHERE t.type='transfer'"
         "   AND t.to_account_id=a.id),0) balance,"
@@ -944,10 +1016,56 @@ def body():
     return request.get_json(force=True, silent=True) or {}
 
 
-def tx_values(b):
+def friend_ids(db):
+    return {r[0] for r in db.execute("SELECT id FROM friends")}
+
+
+def split_values(db, b, t, amt):
+    """Work out (account_id, share_cents, [(friend_id, cents)]) for a transaction.
+    Expense split: friends' parts are what they owe you; your share is the rest.
+    Paid by a friend: no money leaves your accounts; you owe them your share.
+    Settle-up: money moves between you and a friend (in = they paid you)."""
+    known = friend_ids(db)
+    acc = b.get("account_id") or None
+    if t == "settle":
+        fid = int(b.get("friend_id") or 0)
+        if fid not in known:
+            raise ValueError("pick who you settled up with")
+        signed = amt if b.get("direction", "in") == "in" else -amt
+        return acc, None, [(fid, -signed)], signed
+    if t != "expense":
+        return acc, None, [], amt
+    paid_by = int(b.get("paid_by") or 0)
+    share = b.get("share")
+    if paid_by:
+        if paid_by not in known:
+            raise ValueError("pick who paid")
+        mine = amt if share in (None, "") else abs(to_cents(share))
+        if mine > amt:
+            raise ValueError("your share can't be more than the total")
+        return None, mine, [(paid_by, -mine)], amt
+    parts = []
+    for x in b.get("splits") or []:
+        fid, c = int(x.get("friend_id") or 0), abs(to_cents(x.get("amount")))
+        if fid not in known:
+            raise ValueError("unknown friend in the split")
+        if c:
+            parts.append((fid, c))
+    if len({f for f, _ in parts}) != len(parts):
+        raise ValueError("each friend can only be in a split once")
+    if not parts:
+        return acc, None, [], amt
+    theirs = sum(c for _, c in parts)
+    mine = amt - theirs if share in (None, "") else abs(to_cents(share))
+    if mine < 0 or mine + theirs != amt:
+        raise ValueError("your share and your friends' shares must add up to the total")
+    return acc, mine, parts, amt
+
+
+def tx_values(b, db=None):
     t = b.get("type", "expense")
-    if t not in ("expense", "income", "transfer"):
-        raise ValueError("type must be expense, income or transfer")
+    if t not in ("expense", "income", "transfer", "settle"):
+        raise ValueError("type must be expense, income, transfer or settle")
     to_acc = None
     if t == "transfer":
         to_acc = b.get("to_account_id") or None
@@ -962,20 +1080,28 @@ def tx_values(b):
     d = b.get("date") or local_today().isoformat()
     datetime.strptime(d, "%Y-%m-%d")
     tags = ",".join(x.strip() for x in str(b.get("tags", "")).split(",") if x.strip())
-    return (d, t, amt, b.get("category_id") or None, b.get("account_id") or None,
-            (b.get("description") or "").strip(), tags, to_acc)
+    acc, share, parts, stored = split_values(db or get_db(), b, t, amt)
+    cat = None if t == "settle" else b.get("category_id") or None
+    return (d, t, stored, cat, acc, (b.get("description") or "").strip(), tags, to_acc, share), parts
+
+
+def save_splits(db, tid, parts):
+    db.execute("DELETE FROM tx_splits WHERE tx_id=?", (tid,))
+    db.executemany("INSERT INTO tx_splits(tx_id,friend_id,amount_cents) VALUES (?,?,?)",
+                   [(tid, f, c) for f, c in parts])
 
 
 @app.post("/api/transactions")
 def add_tx():
     db = get_db()
     try:
-        v = tx_values(body())
+        v, parts = tx_values(body(), db)
     except (ValueError, TypeError) as e:
         return {"error": str(e)}, 400
     cur = db.execute(
         "INSERT INTO transactions(date,type,amount_cents,category_id,account_id,description,tags,"
-        "to_account_id) VALUES (?,?,?,?,?,?,?,?)", v)
+        "to_account_id,share_cents) VALUES (?,?,?,?,?,?,?,?,?)", v)
+    save_splits(db, cur.lastrowid, parts)
     db.commit()
     return {"id": cur.lastrowid}, 201
 
@@ -984,12 +1110,13 @@ def add_tx():
 def edit_tx(tid):
     db = get_db()
     try:
-        v = tx_values(body())
+        v, parts = tx_values(body(), db)
     except (ValueError, TypeError) as e:
         return {"error": str(e)}, 400
     db.execute(
         "UPDATE transactions SET date=?,type=?,amount_cents=?,category_id=?,account_id=?,"
-        "description=?,tags=?,to_account_id=? WHERE id=?", v + (tid,))
+        "description=?,tags=?,to_account_id=?,share_cents=? WHERE id=?", v + (tid,))
+    save_splits(db, tid, parts)
     db.commit()
     return {"ok": True}
 
@@ -1000,6 +1127,108 @@ def del_tx(tid):
     db.execute("DELETE FROM transactions WHERE id=?", (tid,))
     db.commit()
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- friends (split bills)
+
+def friend_rows(db, include_archived=True):
+    return rows(db.execute(
+        "SELECT f.*, f.opening_cents + COALESCE((SELECT SUM(amount_cents) FROM tx_splits s"
+        "  WHERE s.friend_id=f.id),0) balance,"
+        " (SELECT MAX(t.date) FROM tx_splits s JOIN transactions t ON t.id=s.tx_id"
+        "  WHERE s.friend_id=f.id) last_date,"
+        " (SELECT COUNT(*) FROM tx_splits s WHERE s.friend_id=f.id) uses"
+        " FROM friends f" + ("" if include_archived else " WHERE f.archived=0") +
+        " ORDER BY f.archived, ABS(balance) DESC, f.name"))
+
+
+def friends_summary(db):
+    fs = friend_rows(db)
+    return {"owed_to_me": sum(f["balance"] for f in fs if f["balance"] > 0),
+            "i_owe": -sum(f["balance"] for f in fs if f["balance"] < 0),
+            "people": [f for f in fs if f["balance"]][:5]}
+
+
+@app.get("/api/friends")
+def list_friends():
+    db = get_db()
+    return jsonify({"friends": friend_rows(db), **friends_summary(db)})
+
+
+@app.post("/api/friends")
+def add_friend():
+    b = body()
+    name = (b.get("name") or "").strip()
+    if not name:
+        return {"error": "name is required"}, 400
+    db = get_db()
+    cur = db.execute("INSERT INTO friends(name,color) VALUES (?,?)", (name, b.get("color") or "#22c55e"))
+    db.commit()
+    return {"id": cur.lastrowid}, 201
+
+
+@app.put("/api/friends/<int:fid>")
+def edit_friend(fid):
+    b, db = body(), get_db()
+    data = {}
+    if "name" in b:
+        if not str(b["name"]).strip():
+            return {"error": "name is required"}, 400
+        data["name"] = str(b["name"]).strip()
+    if "color" in b:
+        data["color"] = b["color"]
+    if "archived" in b:
+        data["archived"] = 1 if b["archived"] in (True, 1, "1") else 0
+    if data:
+        db.execute(f"UPDATE friends SET {','.join(k + '=?' for k in data)} WHERE id=?",
+                   list(data.values()) + [fid])
+        db.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/friends/<int:fid>")
+def delete_friend(fid):
+    """Removes the friend and what they owe; your own spending and settle-ups stay as they are."""
+    db = get_db()
+    db.execute("DELETE FROM tx_splits WHERE friend_id=?", (fid,))
+    db.execute("DELETE FROM friends WHERE id=?", (fid,))
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/friends/<int:fid>")
+def friend_detail(fid):
+    db = get_db()
+    f = next((x for x in friend_rows(db) if x["id"] == fid), None)
+    if not f:
+        return {"error": "not found"}, 404
+    ids = [r[0] for r in db.execute("SELECT tx_id FROM tx_splits WHERE friend_id=?", (fid,))]
+    items = []
+    if ids:
+        items = list_transactions(db, {}, limit=10_000_000)
+        items = [dict(t, their=next(x["amount_cents"] for x in t["splits"] if x["friend_id"] == fid))
+                 for t in items if t["id"] in set(ids)]
+    return jsonify({"friend": f, "items": items})
+
+
+@app.post("/api/friends/<int:fid>/settle")
+def settle_friend(fid):
+    """Record a payment between you and a friend. direction 'in' = they paid you."""
+    b = dict(body(), type="settle", friend_id=fid)
+    if not b.get("description"):
+        name = (get_db().execute("SELECT name FROM friends WHERE id=?", (fid,)).fetchone() or ["friend"])[0]
+        b["description"] = f"{name} paid you" if b.get("direction", "in") == "in" else f"You paid {name}"
+    db = get_db()
+    try:
+        v, parts = tx_values(b, db)
+    except (ValueError, TypeError) as e:
+        return {"error": str(e)}, 400
+    cur = db.execute(
+        "INSERT INTO transactions(date,type,amount_cents,category_id,account_id,description,tags,"
+        "to_account_id,share_cents) VALUES (?,?,?,?,?,?,?,?,?)", v)
+    save_splits(db, cur.lastrowid, parts)
+    db.commit()
+    return {"id": cur.lastrowid}, 201
 
 
 # Generic CRUD for the simple tables
@@ -1185,14 +1414,295 @@ def delete_row(table, rid):
 def save_settings():
     db = get_db()
     for k, v in body().items():
-        db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (k, str(v)))
+        if k in ("splitwise_connected", "splitwise_key_hint"):
+            continue
+        db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (k, str(v).strip() if k == SW_KEY else str(v)))
+        if k in (SW_KEY, "splitwise_since"):  # new key or start date: next sync starts over
+            db.execute("DELETE FROM settings WHERE key IN ('splitwise_cursor','splitwise_last_sync')")
+    db.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- Splitwise sync
+#
+# Uses your personal Splitwise API key (Splitwise > Your account > Your apps > Register).
+# Expenses come in with what you paid as the amount and your share as what you spent; the
+# rest becomes what each friend owes you (or what you owe them). Payments become settle-ups.
+
+SW_URL = os.environ.get("SPLITWISE_URL", "https://secure.splitwise.com/api/v3.0").rstrip("/")
+SW_KEY = "splitwise_key"
+SW_AUTO_MINUTES = 60
+_sw_lock = threading.Lock()
+
+# Splitwise category name -> Easy Finance category name
+SW_CATEGORIES = {
+    "dining out": "Dining Out", "liquor": "Dining Out", "groceries": "Groceries",
+    "gas/fuel": "Gas", "parking": "Car", "car": "Car", "taxi": "Transit", "bus/train": "Transit",
+    "rent": "Housing", "mortgage": "Housing", "household supplies": "Shopping",
+    "electricity": "Utilities", "heat/gas": "Utilities", "water": "Utilities", "trash": "Utilities",
+    "tv/phone/internet": "Phone & Internet", "movies": "Entertainment", "games": "Entertainment",
+    "music": "Entertainment", "sports": "Entertainment", "clothing": "Shopping",
+    "electronics": "Shopping", "gifts": "Shopping", "medical expenses": "Health",
+    "hotel": "Travel", "plane": "Travel", "general": "Other",
+}
+
+
+class SplitwiseError(Exception):
+    pass
+
+
+def sw_get(key, path, params=None):
+    url = SW_URL + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}",
+                                                "User-Agent": "EasyFinance/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise SplitwiseError("Splitwise didn't accept the API key. Check it and try again.") from e
+        raise SplitwiseError(f"Splitwise answered with error {e.code}. Try again later.") from e
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise SplitwiseError("Couldn't reach Splitwise. Check the server's internet connection.") from e
+    except ValueError as e:
+        raise SplitwiseError("Splitwise sent something unexpected.") from e
+
+
+def cents(v):
+    try:
+        return int(round(float(v or 0) * 100))
+    except (TypeError, ValueError):
+        return 0
+
+
+def sw_name(u):
+    return " ".join(x for x in ((u or {}).get("first_name"), (u or {}).get("last_name")) if x).strip() or "Friend"
+
+
+def sw_friend(db, sid, name, cache):
+    sid = str(sid)
+    if sid in cache:
+        return cache[sid]
+    r = db.execute("SELECT id FROM friends WHERE splitwise_id=?", (sid,)).fetchone()
+    if r:
+        fid = r[0]
+    else:
+        same = db.execute("SELECT id FROM friends WHERE splitwise_id IS NULL AND LOWER(name)=LOWER(?)",
+                          (name,)).fetchone()
+        if same:  # someone you already added by hand
+            fid = same[0]
+            db.execute("UPDATE friends SET splitwise_id=? WHERE id=?", (sid, fid))
+        else:
+            fid = db.execute("INSERT INTO friends(name,splitwise_id) VALUES (?,?)", (name, sid)).lastrowid
+    cache[sid] = fid
+    return fid
+
+
+def sw_local_date(s):
+    try:
+        d = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+        return d.astimezone(LOCAL_TZ).date().isoformat()
+    except ValueError:
+        return local_today().isoformat()
+
+
+def sw_category(db, e):
+    name = ((e.get("category") or {}).get("name") or "").strip().lower()
+    target = SW_CATEGORIES.get(name, name)
+    for n in (target, "Other"):
+        r = db.execute("SELECT id FROM categories WHERE type='expense' AND LOWER(name)=LOWER(?)"
+                       " ORDER BY parent_id IS NULL DESC LIMIT 1", (n,)).fetchone()
+        if r:
+            return r[0]
+    return None
+
+
+def sw_apply(db, e, me, cfg, cache, counts):
+    sid = str(e["id"])
+    old = db.execute("SELECT id FROM transactions WHERE splitwise_id=?", (sid,)).fetchone()
+
+    def drop():
+        if old:
+            db.execute("DELETE FROM transactions WHERE id=?", (old[0],))
+            counts["removed"] += 1
+
+    if e.get("deleted_at"):
+        return drop()
+    users = e.get("users") or []
+    mine = next((u for u in users if str(u.get("user_id") or (u.get("user") or {}).get("id")) == me), None)
+    if not mine:
+        return drop()
+    paid, owed = cents(mine.get("paid_share")), cents(mine.get("owed_share"))
+    day = sw_local_date(e.get("date"))
+    if not old and day < cfg["since"]:
+        return None
+    names = {str(u.get("user_id") or (u.get("user") or {}).get("id")): sw_name(u.get("user")) for u in users}
+    parts = {}
+    for r in e.get("repayments") or []:
+        frm, to, a = str(r.get("from")), str(r.get("to")), cents(r.get("amount"))
+        if to == me and frm != me:
+            fid = sw_friend(db, frm, names.get(frm, "Friend"), cache)
+            parts[fid] = parts.get(fid, 0) + a
+        elif frm == me and to != me:
+            fid = sw_friend(db, to, names.get(to, "Friend"), cache)
+            parts[fid] = parts.get(fid, 0) - a
+    desc = (e.get("description") or "Splitwise").strip()
+    cur = (e.get("currency_code") or "").upper()
+    if cur and cur != cfg["currency"]:
+        desc += f" ({cur})"
+    if e.get("payment"):
+        typ, amount, share, cat = "settle", owed - paid, None, None
+        acc = cfg["account"]
+        if not amount:
+            return drop()
+    else:
+        if not paid and not owed:
+            return drop()
+        typ, cat = "expense", sw_category(db, e)
+        if paid:
+            amount, share, acc = paid, owed, cfg["account"]
+        else:  # someone else paid: nothing left your accounts
+            amount, share, acc = owed, owed, None
+    vals = (day, typ, amount, cat, acc, desc, "splitwise", share)
+    if old:
+        tid = old[0]
+        db.execute("UPDATE transactions SET date=?,type=?,amount_cents=?,category_id=?,account_id=?,"
+                   "description=?,tags=?,share_cents=? WHERE id=?", vals + (tid,))
+        counts["updated"] += 1
+    else:
+        tid = db.execute("INSERT INTO transactions(date,type,amount_cents,category_id,account_id,"
+                         "description,tags,share_cents,splitwise_id) VALUES (?,?,?,?,?,?,?,?,?)",
+                         vals + (sid,)).lastrowid
+        counts["added"] += 1
+    save_splits(db, tid, [(f, c) for f, c in parts.items() if c])
+    return None
+
+
+def splitwise_sync(db):
+    """Bring Splitwise expenses and payments up to date. Returns counts; raises SplitwiseError."""
+    key = (db.execute("SELECT value FROM settings WHERE key=?", (SW_KEY,)).fetchone() or [""])[0]
+    if not key:
+        raise SplitwiseError("Add your Splitwise API key first.")
+    me_user = (sw_get(key, "/get_current_user") or {}).get("user") or {}
+    me = str(me_user.get("id") or "")
+    if not me:
+        raise SplitwiseError("Splitwise didn't say who you are.")
+    acc = setting(db, "splitwise_account_id")
+    cfg = {"since": setting(db, "splitwise_since") or f"{local_today().year}-01-01",
+           "currency": (setting(db, "splitwise_currency") or me_user.get("default_currency") or "CAD").upper(),
+           "account": int(acc) if acc and db.execute("SELECT 1 FROM accounts WHERE id=?", (acc,)).fetchone()
+           else None}
+    cursor = setting(db, "splitwise_cursor")
+    friends = (sw_get(key, "/get_friends") or {}).get("friends") or []
+    pages, offset, newest = [], 0, cursor
+    while True:
+        params = {"limit": 100, "offset": offset}
+        if cursor:
+            params["updated_after"] = cursor
+        else:
+            params["dated_after"] = cfg["since"]
+        batch = (sw_get(key, "/get_expenses", params) or {}).get("expenses") or []
+        pages += batch
+        for e in batch:
+            u = e.get("updated_at") or ""
+            if u > (newest or ""):
+                newest = u
+        if len(batch) < 100 or offset > 50_000:
+            break
+        offset += 100
+    counts = {"added": 0, "updated": 0, "removed": 0, "friends": 0}
+    cache = {}
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        for f in friends:
+            sw_friend(db, f["id"], sw_name(f), cache)
+        for e in sorted(pages, key=lambda x: x.get("updated_at") or ""):
+            sw_apply(db, e, me, cfg, cache, counts)
+        # make each Splitwise friend's balance match Splitwise (older history, other currencies)
+        for f in friends:
+            fid = cache[str(f["id"])]
+            target = sum(cents(b.get("amount")) for b in f.get("balance") or []
+                         if (b.get("currency_code") or cfg["currency"]).upper() == cfg["currency"])
+            synced = db.execute("SELECT COALESCE(SUM(s.amount_cents),0) FROM tx_splits s JOIN transactions t"
+                                " ON t.id=s.tx_id WHERE s.friend_id=? AND t.splitwise_id IS NOT NULL",
+                                (fid,)).fetchone()[0]
+            db.execute("UPDATE friends SET opening_cents=? WHERE id=?", (target - synced, fid))
+        counts["friends"] = len(friends)
+        now = datetime.now(LOCAL_TZ).isoformat(timespec="seconds")
+        for k, v in (("splitwise_cursor", newest or ""), ("splitwise_last_sync", now),
+                     ("splitwise_last_error", ""), ("splitwise_user", sw_name(me_user)),
+                     ("splitwise_last_result", json.dumps(counts))):
+            db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (k, v))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return counts
+
+
+def run_sync_logged(db):
+    try:
+        return splitwise_sync(db), None
+    except SplitwiseError as e:
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('splitwise_last_error', ?)", (str(e),))
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('splitwise_last_sync', ?)",
+                   (datetime.now(LOCAL_TZ).isoformat(timespec="seconds"),))
+        db.commit()
+        return None, str(e)
+
+
+def maybe_auto_sync(key, last):
+    """Opening the app syncs in the background if the last sync is over an hour old."""
+    if not key or app.config.get("TESTING_NO_AUTOSYNC"):
+        return
+    try:
+        if last and datetime.now(LOCAL_TZ) - datetime.fromisoformat(last) < timedelta(minutes=SW_AUTO_MINUTES):
+            return
+    except ValueError:
+        pass
+    if not _sw_lock.acquire(blocking=False):
+        return
+
+    def work():
+        try:
+            con = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA foreign_keys = ON")
+            run_sync_logged(con)
+            con.close()
+        finally:
+            _sw_lock.release()
+    threading.Thread(target=work, daemon=True).start()
+
+
+@app.post("/api/splitwise/sync")
+def splitwise_sync_now():
+    if not _sw_lock.acquire(timeout=60):
+        return {"error": "A sync is already running. Try again in a minute."}, 409
+    try:
+        counts, err = run_sync_logged(get_db())
+    finally:
+        _sw_lock.release()
+    if err:
+        return {"error": err}, 400
+    return {"ok": True, **counts}
+
+
+@app.post("/api/splitwise/disconnect")
+def splitwise_disconnect():
+    """Forget the key. Bills already brought in stay (they're tagged 'splitwise')."""
+    db = get_db()
+    db.execute("DELETE FROM settings WHERE key IN (?, 'splitwise_cursor', 'splitwise_last_sync',"
+               " 'splitwise_last_error', 'splitwise_user', 'splitwise_last_result')", (SW_KEY,))
     db.commit()
     return {"ok": True}
 
 
 # ---------------------------------------------------------------- import / export / backup
 
-CSV_COLS = ["date", "type", "amount", "category", "account", "description", "tags", "to_account"]
+CSV_COLS = ["date", "type", "amount", "category", "account", "description", "tags", "to_account", "my_share"]
 
 
 @app.get("/api/export.csv")
@@ -1206,7 +1716,8 @@ def export_csv():
         if r["parent_category"]:
             cat = f"{r['parent_category']} > {cat}"
         w.writerow([r["date"], r["type"], f"{r['amount_cents'] / 100:.2f}", cat,
-                    r["account"] or "", r["description"], r["tags"], r["to_account"] or ""])
+                    r["account"] or "", r["description"], r["tags"], r["to_account"] or "",
+                    "" if r["share_cents"] is None else f"{r['share_cents'] / 100:.2f}"])
     return Response(buf.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition":
                              f"attachment; filename=easy-finance-{local_today()}.csv"})
@@ -1237,6 +1748,8 @@ def import_csv():
             typ = row.get("type", "").lower()
             if typ == "transfer" and not row.get("to_account"):
                 typ = ""
+            if typ == "settle":  # settle-ups need a friend; they aren't in the file
+                raise ValueError
             if typ not in ("expense", "income", "transfer"):
                 typ = "expense" if raw < 0 else "income"
             d = row.get("date", "")
@@ -1280,10 +1793,16 @@ def import_csv():
         if typ == "transfer" and (not aid or aid == to_id):
             skipped += 1
             continue
+        share = None
+        if typ == "expense" and row.get("my_share"):
+            try:
+                share = min(abs(to_cents(row["my_share"])), abs(raw))
+            except ValueError:
+                share = None
         db.execute(
             "INSERT INTO transactions(date,type,amount_cents,category_id,account_id,description,tags,"
-            "to_account_id) VALUES (?,?,?,?,?,?,?,?)",
-            (d, typ, abs(raw), cid, aid, row.get("description", ""), row.get("tags", ""), to_id))
+            "to_account_id,share_cents) VALUES (?,?,?,?,?,?,?,?,?)",
+            (d, typ, abs(raw), cid, aid, row.get("description", ""), row.get("tags", ""), to_id, share))
         added += 1
     db.commit()
     return {"added": added, "skipped": skipped}
