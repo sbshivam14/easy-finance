@@ -1,0 +1,21 @@
+# Easy Finance  ->  http://<server-ip>:8082
+name: easy-finance
+
+services:
+  easy-finance:
+    build: .
+    image: easy-finance:local
+    container_name: easy-finance
+    restart: unless-stopped
+    ports:
+      - "8082:8000"            # 8082 on the VM (3001, 8080, 8081, 7575 are taken)
+    environment:
+      TZ: America/Toronto      # decides what "today" is for bills and reminders
+      APP_USER: ${APP_USER:-}          # optional login, set in .env
+      APP_PASSWORD: ${APP_PASSWORD:-}
+    volumes:
+      - easy-finance-data:/data        # the database lives here
+    mem_limit: 256m
+
+volumes:
+  easy-finance-data:

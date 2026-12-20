@@ -1,0 +1,9 @@
+# never commit data or secrets
+.env
+*.db
+*.db-wal
+*.db-shm
+data/
+safety-copies/
+__pycache__/
+*.pyc

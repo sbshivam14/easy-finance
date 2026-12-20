@@ -1,2 +1,118 @@
-# easy-finance
-Self-hosted personal finance tracker (Flask + SQLite, Docker Compose)
+# Easy Finance
+
+Self-hosted, black-and-green money tracker: income and expenses, budgets, net worth, alerts and Apple Pay.
+It runs as one small Docker container (about 70 MB of memory) and keeps everything in one SQLite file on your own server.
+
+In the steps below, replace `<server-ip>` with the address of the machine that runs Docker (for example `192.168.1.50`).
+
+| What | Value |
+|---|---|
+| Port | **8082** (change it in `compose.yml` if it's taken) |
+| Data | Docker volume `easy-finance_easy-finance-data` (one SQLite file) |
+| Memory | about 70 MB, capped at 256 MB |
+| Health check | `http://<server-ip>:8082/health` |
+
+---
+
+## 1. Install (about 5 minutes)
+
+You need a Linux machine (or VM) with **Docker** and **Docker Compose**.
+
+1. Get the code:
+   ```bash
+   git clone https://github.com/sbshivam14/easy-finance.git
+   cd easy-finance
+   ```
+2. *(Optional, recommended)* Turn on a login:
+   ```bash
+   cp .env.example .env
+   nano .env
+   ```
+   Set `APP_USER=` and `APP_PASSWORD=` (use a new password, not one you use elsewhere). Save with **Ctrl+O, Enter, Ctrl+X**.
+   If the password contains a `$`, write it as `$$`.
+3. Set your time zone: in `compose.yml`, change `TZ: America/Toronto` to yours
+   (e.g. `Europe/London`, `Asia/Kolkata`). Bills and reminders use it.
+4. Build and start it (the first build takes 1–2 minutes):
+   ```bash
+   docker compose up -d --build
+   ```
+5. Check it's running – after about 20 seconds STATUS should say **healthy**:
+   ```bash
+   docker compose ps
+   ```
+6. Open **http://`<server-ip>`:8082** in your browser.
+
+> If `docker compose` says "permission denied", add your user to the `docker` group and log in again,
+> or put `sudo` in front.
+
+---
+
+## 2. Optional extras
+
+- **Nice name instead of an IP:** point a local DNS name (e.g. `finance.home`) at your reverse proxy
+  (Nginx Proxy Manager, Caddy, Traefik) and forward it to `<server-ip>:8082`.
+- **Uptime monitor:** watch `http://<server-ip>:8082/health` (returns `ok`).
+- **Dashboard tile:** add it to Homarr, Homepage or similar with the same address.
+
+---
+
+## 3. On your iPhone
+
+1. In Safari open **http://`<server-ip>`:8082** → **Share** → **Add to Home Screen**. It opens full screen like an app.
+2. Away from home: use a VPN to your home network (e.g. Tailscale or WireGuard) and the number address.
+3. Apple Pay: in the app go to **Settings → Apple Pay → Easy Finance** and follow the 6 steps
+   (about 2 minutes in the Shortcuts app).
+
+---
+
+## 4. First things to set up in the app
+
+1. **Accounts** – rename Chequing / Credit Card / Cash, add your other cards. For each card set the
+   **Payment due day** and **Name in Apple Wallet**.
+2. **Categories** – add your own; drag one onto another to make it a sub-category.
+3. **Budgets** – type a monthly amount next to each category.
+4. **Recurring** – rent, phone, subscriptions, paycheque (monthly or every 7/14/28/any days).
+5. **Net Worth** – add gold (grams × price), stocks, savings, loans.
+
+---
+
+## Backups
+
+- **In the app:** **Settings → Your data → Download backup** saves one `.db` file.
+- **Restore:** **Settings → Restore backup**. A safety copy of your current data is saved first, so you can undo it.
+- **Whole machine:** back up the VM or the Docker volume with your usual backup tool.
+
+---
+
+## Updating to a new version
+
+Your data is in the Docker volume, so updating the code never touches it.
+
+```bash
+cd easy-finance
+git pull
+docker compose up -d --build
+```
+Your `.env` file is kept. Older databases are upgraded automatically on start.
+
+---
+
+## Handy commands (run inside the `easy-finance` folder)
+
+| Task | Command |
+|---|---|
+| See if it's running | `docker compose ps` |
+| Show the log | `docker compose logs --tail 50` |
+| Restart | `docker compose restart` |
+| Stop | `docker compose down` (data is kept) |
+| Start again | `docker compose up -d` |
+| Where the data is | `docker volume inspect easy-finance_easy-finance-data` |
+
+**Never run `docker compose down -v`** – the `-v` deletes the data volume.
+
+## Troubleshooting
+
+- **Port 8082 already in use:** change the left number in `compose.yml` (`"8083:8000"`), then `docker compose up -d`.
+- **Page won't load:** `docker compose logs --tail 50` and look at the last lines.
+- **Wrong dates on bills/reminders:** check `TZ` in `compose.yml`.
+- **Forgot the login:** edit `.env`, then `docker compose up -d`.
