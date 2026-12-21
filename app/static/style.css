@@ -257,7 +257,7 @@ details[open] summary { color: var(--green-2); }
 /* ---------------------------------------------------------------- round ＋ button */
 .fab {
   position: fixed; z-index: 30; left: 50%; bottom: calc(26px + env(safe-area-inset-bottom)); transform: translateX(-50%);
-  width: 54px; height: 54px; border-radius: 50%; border: 0; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none;
+  width: 54px; height: 54px; border-radius: 50%; border: 0; cursor: pointer; user-select: none; -webkit-user-select: none;
   display: grid; place-items: center; color: #021006;
   background: radial-gradient(circle at 35% 30%, #6ef59b, var(--green) 55%, #15803d);
   box-shadow: 0 0 0 3px rgba(0,0,0,.85), 0 8px 22px -6px rgba(34,197,94,.75), 0 4px 10px rgba(0,0,0,.6);
@@ -267,9 +267,6 @@ details[open] summary { color: var(--green-2); }
 .fab:hover { box-shadow: 0 0 0 4px rgba(0,0,0,.85), 0 12px 34px -4px rgba(34,197,94,.95), 0 4px 12px rgba(0,0,0,.6); }
 .fab:active { transform: translateX(-50%) scale(.94); }
 .fab:focus-visible { outline: 3px solid var(--green-2); outline-offset: 4px; }
-.fab.moved { bottom: auto; transform: none; }
-.fab.moved:active { transform: scale(.94); }
-.fab.dragging, .fab.moved.dragging { transform: scale(1.1); cursor: grabbing; box-shadow: 0 0 0 4px rgba(0,0,0,.85), 0 18px 40px -6px rgba(34,197,94,.9); }
 
 /* phone tab bar (hidden on desktop) */
 .tabbar { display: none; }
@@ -319,7 +316,9 @@ details[open] summary { color: var(--green-2); }
   .tabbar span { font-size: 20px; line-height: 1; filter: grayscale(.6); }
   .tabbar a.active { color: var(--green-2); background: none; box-shadow: none; }
   .tabbar a.active span { filter: none; }
-  .fab { bottom: calc(80px + env(safe-area-inset-bottom)); width: 52px; height: 52px; }
+  /* ＋ sits in the middle slot of the tab bar, raised a little */
+  .tab-fab-slot { display: block; }
+  .fab { z-index: 26; bottom: calc(14px + env(safe-area-inset-bottom)); width: 58px; height: 58px; }
 
   /* cards & charts */
   .grid { gap: 10px; }
@@ -597,3 +596,38 @@ details.card summary { cursor: pointer; color: var(--muted); }
   .friend-row .btn { padding: 6px 10px; }
   .friend-detail { margin-left: 4px; padding-left: 10px; }
 }
+
+/* ---------------------------------------------------------------- v0.4 */
+/* swipe an account left to delete */
+.swipe-wrap { position: relative; border-radius: var(--radius); min-width: 0; }
+.swipe-wrap > .acc-card { position: relative; z-index: 1; touch-action: pan-y; height: 100%; }
+.swipe-del {
+  position: absolute; z-index: 0; top: 0; right: 0; bottom: 0; width: 120px; border: 0; border-radius: var(--radius);
+  display: none; flex-direction: column; align-items: flex-end; justify-content: center; gap: 2px; padding-right: 26px;
+  background: linear-gradient(90deg, rgba(242,107,94,.2), var(--red)); color: #fff; font-size: 20px; font-weight: 700; cursor: pointer;
+}
+.swipe-del span { font-size: 12px; }
+.swipe-del { opacity: 0; transition: opacity .15s; }
+.swipe-wrap.swiped .swipe-del { opacity: 1; }
+.swipe-hint { display: none; font-size: 12px; text-align: center; margin: 4px 0 0; }
+
+/* add sheet: Date and Account boxes the same size and lined up */
+.row2 > label { min-width: 0; }
+.row2 input, .row2 select { height: 46px; box-sizing: border-box; }
+.row2 input[type=date] { -webkit-appearance: none; appearance: none; display: block; width: 100%; max-width: 100%; text-align: left; line-height: 26px; }
+.row2 input[type=date]::-webkit-date-and-time-value { text-align: left; }
+.row2 input[type=date]::-webkit-datetime-edit { padding: 0; }
+
+@media (max-width: 760px) {
+  .swipe-del { display: flex; }
+  .swipe-hint { display: block; }
+  .row2 input, .row2 select { height: 50px; font-size: 16px; }
+}
+
+/* Apple Pay setup card */
+.ap-h { margin: 18px 0 6px; font-size: 14px; color: var(--green-2); }
+.ap-h small { font-weight: 500; margin-left: 6px; }
+.ap-var { display: inline-block; padding: 1px 8px; margin: 0 3px; border-radius: 7px; background: rgba(59,130,246,.18); color: #7fb2ff; font-weight: 600; font-size: 13px; }
+.ap-look { margin: 8px 0 4px; font-size: 14px; color: var(--text); }
+.ap-check { margin: 12px 0 4px; padding: 12px 14px; border: 1px solid var(--line-2); border-radius: 12px; background: #000; font-size: 13px; display: grid; gap: 6px; word-break: break-all; }
+.ap-check b { color: var(--text); }

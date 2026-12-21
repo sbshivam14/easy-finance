@@ -59,8 +59,8 @@
   </main>
 </div>
 
-<!-- Floating add button (drag it to move it) -->
-<button id="fab" class="fab" aria-label="Add a transaction" title="Add a transaction (N). Drag to move.">
+<!-- Round add button (fixed: bottom middle) -->
+<button id="fab" class="fab" aria-label="Add a transaction" title="Add a transaction (N)">
   <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>
 </button>
 
@@ -68,7 +68,7 @@
 <nav class="tabbar" id="tabbar" aria-label="Main">
   <a href="#dashboard" data-view="dashboard"><span>📊</span>Home</a>
   <a href="#transactions" data-view="transactions"><span>🧾</span>Activity</a>
-  <a href="#wealth" data-view="wealth"><span>💰</span>Wealth</a>
+  <span class="tab-fab-slot" aria-hidden="true"></span>
   <a href="#budgets" data-view="budgets"><span>🎯</span>Budgets</a>
   <button type="button" id="moreBtn"><span>☰</span>More</button>
 </nav>

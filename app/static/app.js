@@ -626,7 +626,7 @@ V.goals = async (el) => {
       return `<div class="card goal"><h3>${esc(g.icon)} ${esc(g.name)} <span class="pill ${pct >= 100 ? "on" : ""}">${pct}%</span></h3>
         <div class="big">${money(g.saved_cents, { round: true })} <small>of ${money(g.target_cents, { round: true })}</small></div>
         <div class="bar"><i style="width:${pct}%"></i></div><div style="margin-top:8px">${pct >= 100 ? '<small class="pos">Goal reached 🎉</small>' : hint}</div>
-        <div class="actions"><input data-amt="${g.id}" inputmode="decimal" placeholder="Amount" style="width:100px">
+        <div class="actions"><input data-amt="${g.id}" inputmode="decimal" placeholder="$" aria-label="Amount" style="width:100px">
         <button class="btn small" data-add="${g.id}">＋ Add</button><button class="btn small" data-sub="${g.id}">− Remove</button>
         <span class="grow"></span><button class="icon-btn" data-delg="${g.id}" title="Delete">🗑</button></div></div>`;
     }).join("") || `<div class="empty card">No goals yet. Try “Emergency fund” or “New GPU”.</div>`}</div>`;
@@ -816,6 +816,49 @@ V.categories = async (el) => {
   });
 };
 
+/* swipe a card left to show its Delete button (touch screens) */
+const Swipe = (() => {
+  const W = 96; // width of the Delete button
+  let openCard = null;
+  const set = (card, x, anim) => { card.style.transition = anim ? "transform .2s ease" : "none"; card.style.transform = x ? `translateX(${x}px)` : ""; card.parentElement.classList.toggle("swiped", x < 0); };
+  const close = (card) => { if (card) set(card, 0, true); if (openCard === card) openCard = null; };
+  document.addEventListener("pointerdown", (e) => { if (openCard && !openCard.parentElement.contains(e.target)) close(openCard); }, true);
+  return {
+    close,
+    attach(card) {
+      let sx = 0, sy = 0, x0 = 0, dx = 0, mode = null, id = null;
+      card.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "mouse" || e.target.closest("input, select, textarea, button, summary, details[open] *")) return;
+        id = e.pointerId; sx = e.clientX; sy = e.clientY; mode = null; dx = 0;
+        x0 = openCard === card ? -W : 0;
+      });
+      card.addEventListener("pointermove", (e) => {
+        if (e.pointerId !== id) return;
+        const mx = e.clientX - sx, my = e.clientY - sy;
+        if (!mode) {
+          if (Math.abs(mx) < 8 && Math.abs(my) < 8) return;
+          mode = Math.abs(mx) > Math.abs(my) * 1.3 ? "x" : "y";
+          if (mode === "x") { card.setPointerCapture(id); if (openCard && openCard !== card) close(openCard); }
+        }
+        if (mode !== "x") return;
+        dx = Math.min(0, Math.max(-W - 30, x0 + mx));
+        set(card, dx, false);
+      });
+      const end = (e) => {
+        if (e.pointerId !== id) return;
+        id = null;
+        if (mode !== "x") return;
+        if (dx < -W / 2) { set(card, -W, true); openCard = card; } else close(card);
+        const eat = (ev) => { ev.preventDefault(); ev.stopPropagation(); };
+        card.addEventListener("click", eat, { capture: true, once: true });
+        setTimeout(() => card.removeEventListener("click", eat, { capture: true }), 400);
+      };
+      card.addEventListener("pointerup", end);
+      card.addEventListener("pointercancel", end);
+    },
+  };
+})();
+
 V.accounts = async (el) => {
   const list = await api(`/api/account-stats?month=${S.month}`);
   const assets = list.filter((a) => a.kind !== "credit").reduce((s, a) => s + a.balance, 0);
@@ -838,7 +881,7 @@ V.accounts = async (el) => {
     <div class="grid acc-grid section-gap">${list.map((a) => {
       const credit = a.kind === "credit", owe = Math.max(0, -a.balance);
       const util = credit && a.limit_cents ? Math.round((owe / a.limit_cents) * 100) : null;
-      return `<div class="card acc-card" data-id="${a.id}">
+      return `<div class="swipe-wrap" data-id="${a.id}"><button type="button" class="swipe-del" tabindex="-1" aria-hidden="true">🗑<span>Delete</span></button><div class="card acc-card" data-id="${a.id}">
         <div class="acc-top"><span class="acc-ic" style="border-color:${esc(a.color)}">${kindIcon(a.kind)}</span>
           <input class="a-name" value="${esc(a.name)}" aria-label="Account name">
           <input class="a-color" type="color" value="${esc(a.color || "#22c55e")}" aria-label="Colour"></div>
@@ -854,8 +897,9 @@ V.accounts = async (el) => {
           ${credit ? `<div class="row2"><label>Credit limit<input class="a-limit" inputmode="decimal" value="${a.limit_cents ? (a.limit_cents / 100).toFixed(0) : ""}" placeholder="optional"></label>
             <label>Payment due day<input class="a-due" type="number" min="1" max="31" value="${a.due_day || ""}" placeholder="e.g. 23"></label></div>` : ""}
           <div class="dlg-foot"><button class="btn small a-del danger" type="button">Delete account</button><span class="grow"></span><button class="btn small a-save primary" type="button">Save</button></div></details>
-        <div class="acc-foot"><a href="#transactions" class="a-tx">View transactions →</a><small class="muted">${a.uses} transactions</small></div></div>`;
-    }).join("")}</div>`;
+        <div class="acc-foot"><a href="#transactions" class="a-tx">View transactions →</a><small class="muted">${a.uses} transactions</small></div></div></div>`;
+    }).join("")}</div>
+    <p class="muted swipe-hint">Tip: on a phone, swipe an account to the left to delete it.</p>`;
   const syncKind = () => { const c = $("#aaKind").value === "credit"; $("#aaLimitL").hidden = !c; $("#aaDueL").hidden = !c; $("#aaOpenT").textContent = c ? "Amount owed now" : "Current balance"; };
   $("#aaKind").addEventListener("change", syncKind); syncKind();
   $("#addAcc").addEventListener("submit", async (e) => {
@@ -880,10 +924,13 @@ V.accounts = async (el) => {
       body.wallet_name = $(".a-wallet", card).value.trim();
       await quick(body); render();
     });
-    $(".a-del", card).addEventListener("click", async () => {
-      if (!(await ask(`Delete “${a.name}”?${a.uses ? ` Its ${a.uses} transactions are kept but will have no account.` : ""}`))) return;
-      await api(`/api/accounts/${id}`, { method: "DELETE" }); await loadMeta(); toast("Deleted"); render();
-    });
+    const del = async () => {
+      if (!(await ask(`Delete “${a.name}”?${a.uses ? ` Its ${a.uses} transactions are kept but will have no account.` : ""}`, "Delete"))) { Swipe.close(card); return; }
+      try { await api(`/api/accounts/${id}`, { method: "DELETE" }); await loadMeta(); toast("Deleted"); render(); } catch (err) { toast(err.message); }
+    };
+    $(".a-del", card).addEventListener("click", del);
+    $(".swipe-del", card.parentElement).addEventListener("click", del);
+    Swipe.attach(card);
     $(".a-tx", card).addEventListener("click", () => { V.transactions.f = { q: "", type: "", category_id: "", account_id: String(id), all: false }; });
   });
 };
@@ -1045,24 +1092,38 @@ V.settings = async (el) => {
   el.innerHTML = `<div class="grid half">
     <div class="card settings-card"><h3>General</h3><label>Currency symbol<input id="setCur" value="${esc(cur())}" maxlength="4" style="width:80px"></label>
       <div class="list-item"><span class="grow">Categories &amp; sub-categories</span><a class="btn" href="#categories">Manage categories</a></div>
-      <div class="list-item"><span class="grow">Round ＋ button<br><small>Drag it anywhere on the screen. This puts it back at the bottom middle.</small></span><button class="btn" id="fabReset">Reset position</button></div>
       <div class="list-item"><span class="grow">Use it like an app<br><small>iPhone: Share → Add to Home Screen. Android: ⋮ menu → Add to Home screen.</small></span></div>
       ${S.settings.login_on ? `<div class="list-item"><span class="grow">Sign out<br><small>You'll need your username and password to come back in on this device.</small></span><button class="btn" id="signOut">Sign out</button></div>` : ""}</div>
     <div class="card"><h3>Accounts</h3><div class="list-item"><span class="grow">Bank accounts, credit cards, cash…<br><small>${S.accounts.map((a) => esc(a.name)).join(" · ")}</small></span><a class="btn" href="#accounts">Manage accounts</a></div></div>
     <div class="card settings-card" id="applePayCard"><h3>Apple Pay → Easy Finance <small>one-time setup on your iPhone, about 2 minutes</small></h3>
       <p class="muted" style="margin-top:0">After you pay with Apple Pay, your iPhone opens Easy Finance with the expense already filled in. You check it and tap <b>Save</b>.</p>
+      <h4 class="ap-h">1 · Create the automation</h4>
       <ol class="steps">
-        <li>Open the <b>Shortcuts</b> app → <b>Automation</b> tab → <b>＋</b> (New Automation) → <b>Transaction</b>.</li>
-        <li>Choose your cards, leave category and merchant as “Any”, pick <b>Run Immediately</b>, then <b>Next</b> → <b>New Blank Automation</b>.</li>
-        <li>Add a <b>Text</b> action and type this, inserting the blue variables from <b>Shortcut Input</b> (tap it and switch it to Amount, Merchant, Card):
-          <div class="copy-row"><input readonly class="copy-src" value="Amount|Merchant|Card"></div>
-          <small>That is: <i>Amount</i>, a <b>|</b> line, <i>Merchant</i>, <b>|</b>, <i>Card</i>.</small></li>
-        <li>Add <b>URL Encode</b> (it uses the Text automatically).</li>
-        <li>Add another <b>Text</b> action with this address, then put the <b>URL Encoded Text</b> variable at the end:
-          <div class="copy-row"><input readonly class="copy-src" id="apLink" value=""><button type="button" class="btn small" data-copy="apLink">Copy</button></div></li>
-        <li>Add <b>Open URLs</b>. Tap <b>Done</b>. That's it.</li>
+        <li>Open the <b>Shortcuts</b> app → <b>Automation</b> tab → <b>＋</b>.</li>
+        <li>Search <b>Wallet</b> and pick <b>When Any Card is tapped</b>. <small>(Older iPhones call it <b>Transaction</b>.)</small></li>
+        <li>Leave <b>Any Card</b>, <b>Any Category</b> and <b>Any Merchant</b> as they are. Keep <b>Enabled</b> on and turn <b>Notify</b> off. <small>(Older iPhones: choose <b>Run Immediately</b>, then <b>New Blank Automation</b>.)</small></li>
       </ol>
-      <p class="muted"><b>Away from home?</b> Turn on Tailscale on your phone and use the number address above (not a .homelab name). On the <a href="#accounts">Accounts</a> page, set each card's <b>Name in Apple Wallet</b> so payments land in the right account.</p>
+      <h4 class="ap-h">2 · Add four actions <small>use the Search bar at the bottom</small></h4>
+      <ol class="steps">
+        <li><b>Text</b>. Tap inside it, then tap the blue <b>Transaction</b> variable under the trigger. Tap the bubble it adds and choose <b>Amount</b>. Type <b>|</b>, add <b>Transaction</b> again and set it to <b>Merchant</b>. Type <b>|</b>, add it once more and set it to <b>Card or Pass</b>.
+          <div class="ap-look"><span class="ap-var">Amount</span>|<span class="ap-var">Merchant</span>|<span class="ap-var">Card or Pass</span></div>
+          <small>They must be three blue bubbles, not typed words. Older iPhones call the variable <b>Shortcut Input</b>.</small></li>
+        <li><b>URL Encode</b>. It picks up the Text from step 1 by itself.</li>
+        <li><b>Text</b> again. Paste this address, then tap right after <b>p=</b> and add the blue <b>URL Encoded Text</b> variable (no space):
+          <div class="copy-row"><input readonly class="copy-src" id="apLink" value=""><button type="button" class="btn small" data-copy="apLink">Copy</button></div></li>
+        <li><b>Open URLs</b>. It should read <b>Open Text</b>. Tap the back arrow to save.</li>
+      </ol>
+      <div class="ap-check"><b>Finished, it looks like this:</b>
+        <div>When Any Card is tapped</div>
+        <div>Text: <span class="ap-var">Amount</span>|<span class="ap-var">Merchant</span>|<span class="ap-var">Card or Pass</span></div>
+        <div>URL Encode: Text</div>
+        <div>Text: <span class="ap-addr"></span><span class="ap-var">URL Encoded Text</span></div>
+        <div>Open: Text</div></div>
+      <h4 class="ap-h">3 · Match your cards</h4>
+      <p class="muted" style="margin-top:0">On the <a href="#accounts">Accounts</a> page, open each card's <b>Edit details</b> and fill in <b>Name in Apple Wallet</b>. One word from the Wallet name is enough, e.g. <b>Cobalt</b> for “American Express Cobalt® Card” or <b>Scene+ Visa</b> for “Scotiabank Scene+ Visa Card”. You find the exact name in the Wallet app by tapping the card.</p>
+      <h4 class="ap-h">4 · Test it</h4>
+      <p class="muted" style="margin-top:0">Pay for something small with Apple Pay. Easy Finance opens with the amount, the shop and the card already filled in; pick a category and tap <b>Save</b>. If iPhone asks to allow opening the page, choose <b>Always Allow</b>. The ▶ button in Shortcuts can't test it, because there is no payment to read.</p>
+      <p class="muted"><b>Away from home?</b> Turn on Tailscale on your phone and use the number address above (not a .homelab name). <b>Login on?</b> Sign in once in Safari with “Keep me signed in”, because the link opens in Safari.</p>
       <button type="button" class="btn" id="apTry">Try it with a sample payment</button></div>
     ${swCard()}
     <div class="card settings-card"><h3>Notifications <small>shown under the 🔔 at the top right</small></h3>
@@ -1098,6 +1159,7 @@ V.settings = async (el) => {
   const local = /^(localhost|127\.)/.test(host) || /claudeusercontent\.com$|claude\.ai$/.test(host);
   const origin = local ? "http://YOUR-SERVER-IP:8082" : location.origin;
   $("#apLink").value = `${origin}/add?p=`;
+  $$(".ap-addr").forEach((e) => { e.textContent = `${origin}/add?p=`; });
   if (!local && !/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
     $("#apLink").closest("li").insertAdjacentHTML("beforeend", `<small class="warn-text">You opened Easy Finance by name (${esc(host)}). For use away from home with Tailscale, change the start to the number address, e.g. http://192.168.1.50:8082</small>`);
   }
@@ -1108,7 +1170,6 @@ V.settings = async (el) => {
     catch { inp.focus(); inp.select(); toast("Selected – press and hold to copy"); }
   }));
   $("#apTry").addEventListener("click", () => openFromPayment({ amount: "$54.20", merchant: "PETRO-CANADA #0042", card: S.accounts.find((a) => a.kind === "credit")?.wallet_name || S.accounts.find((a) => a.kind === "credit")?.name || "Visa" }));
-  $("#fabReset").addEventListener("click", () => { Fab.reset(); toast("＋ button moved back"); });
   $("#signOut")?.addEventListener("click", async () => {
     if (!(await ask("Sign out of Easy Finance on this device?", "Sign out"))) return;
     try { await fetch("/api/logout", { method: "POST" }); } finally { location.replace("/login"); }
@@ -1620,48 +1681,11 @@ const Alerts = (() => {
   return { refresh };
 })();
 
-/* ---------------------------------------------------------------- round ＋ button: tap to add, drag to move */
-const Fab = (() => {
-  const fab = $("#fab"), KEY = "ef-fab-pos", MOVE = 8;
-  const size = () => fab.offsetWidth || 54;
-  let pos = null; // {fx, fy}: position as fractions of the free space, so it survives rotation
-  try { pos = JSON.parse(localStorage.getItem(KEY)); } catch { pos = null; }
-  const place = () => {
-    if (!pos) { fab.classList.remove("moved"); fab.style.left = fab.style.top = ""; return; }
-    fab.classList.add("moved");
-    const x = Math.round(pos.fx * (innerWidth - size())), y = Math.round(pos.fy * (innerHeight - size()));
-    fab.style.left = Math.min(Math.max(6, x), innerWidth - size() - 6) + "px";
-    fab.style.top = Math.min(Math.max(6, y), innerHeight - size() - 6) + "px";
-  };
-  let start = null, dragging = false;
-  fab.addEventListener("pointerdown", (e) => {
-    fab.setPointerCapture(e.pointerId);
-    const r = fab.getBoundingClientRect();
-    start = { x: e.clientX, y: e.clientY, dx: e.clientX - r.left, dy: e.clientY - r.top };
-    dragging = false;
-  });
-  fab.addEventListener("pointermove", (e) => {
-    if (!start) return;
-    if (!dragging && Math.hypot(e.clientX - start.x, e.clientY - start.y) < MOVE) return;
-    if (!dragging) { dragging = true; fab.classList.add("dragging"); }
-    const x = e.clientX - start.dx, y = e.clientY - start.dy;
-    pos = { fx: Math.min(1, Math.max(0, x / (innerWidth - size()))), fy: Math.min(1, Math.max(0, y / (innerHeight - size()))) };
-    place();
-  });
-  const end = (e) => {
-    if (!start) return;
-    start = null; fab.classList.remove("dragging");
-    if (dragging) { try { localStorage.setItem(KEY, JSON.stringify(pos)); } catch { /* ignore */ } }
-    else if (e.type === "pointerup") openTx();
-    dragging = false;
-  };
-  fab.addEventListener("pointerup", end);
-  fab.addEventListener("pointercancel", end);
-  fab.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openTx(); } });
-  fab.addEventListener("click", (e) => e.preventDefault());
-  addEventListener("resize", place);
-  place();
-  return { reset() { pos = null; try { localStorage.removeItem(KEY); } catch { /* ignore */ } place(); } };
+/* ---------------------------------------------------------------- round ＋ button: fixed, tap to add */
+(() => {
+  const fab = $("#fab");
+  try { localStorage.removeItem("ef-fab-pos"); } catch { /* old drag position from v0.3 */ }
+  fab.addEventListener("click", () => openTx());
 })();
 
 /* ---------------------------------------------------------------- side menu (desktop) / More drawer (phone) */
