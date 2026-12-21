@@ -842,6 +842,15 @@ def normalize_merchant(m):
     return re.sub(r"[^a-z0-9]+", " ", m).strip()
 
 
+CARD_WORDS = {"card", "the", "credit", "debit", "payment"}
+
+
+def card_key(name):
+    """'American Express Cobalt® Card' -> 'amex cobalt': no symbols, capitals or filler words."""
+    t = re.sub(r"[^a-z0-9+]+", " ", (name or "").lower().replace("american express", "amex"))
+    return " ".join(w for w in t.split() if w not in CARD_WORDS)
+
+
 @app.get("/api/suggest")
 def suggest():
     """For a payment from Apple Pay: which account the card is, which category was used last time,
@@ -851,10 +860,17 @@ def suggest():
     out = {"account_id": None, "category_id": None, "last": None, "duplicate": None}
     if card:
         accts = rows(db.execute("SELECT * FROM accounts ORDER BY sort, id"))
-        exact = [a for a in accts if (a["wallet_name"] or "").strip().lower() == card]
-        fuzzy = [a for a in accts if a["name"].lower() in card or card in a["name"].lower()
-                 or (a["wallet_name"] and (a["wallet_name"].lower() in card or card in a["wallet_name"].lower()))]
-        pick = (exact or fuzzy or [None])[0]
+        c = card_key(card)
+        cw = set(c.split())
+
+        def has(name):  # every word of the name appears in what Wallet sent (or the other way round)
+            k = card_key(name)
+            return bool(k) and (k in c or c in k or set(k.split()) <= cw)
+
+        exact = [a for a in accts if c and card_key(a["wallet_name"]) == c]
+        by_wallet = [a for a in accts if has(a["wallet_name"])]
+        by_name = [a for a in accts if has(a["name"])]
+        pick = (exact or by_wallet or by_name or [None])[0]
         out["account_id"] = pick["id"] if pick else None
     key = normalize_merchant(merchant)
     if key:
