@@ -31,6 +31,8 @@ You need a Linux machine (or VM) with **Docker** and **Docker Compose**.
    ```
    Set `APP_USER=` and `APP_PASSWORD=` (use a new password, not one you use elsewhere). Save with **Ctrl+O, Enter, Ctrl+X**.
    If the password contains a `$`, write it as `$$`.
+   You'll get a sign-in page (not a browser pop-up). "Keep me signed in" lasts 90 days per device;
+   **Settings → Sign out** signs that device out. Changing the password in `.env` signs every device out.
 3. Set your time zone: in `compose.yml`, change `TZ: America/Toronto` to yours
    (e.g. `Europe/London`, `Asia/Kolkata`). Bills and reminders use it.
 4. Build and start it (the first build takes 1–2 minutes):
@@ -150,4 +152,5 @@ Your `.env` file is kept. Older databases are upgraded automatically on start.
 - **Port 8082 already in use:** change the left number in `compose.yml` (`"8083:8000"`), then `docker compose up -d`.
 - **Page won't load:** `docker compose logs --tail 50` and look at the last lines.
 - **Wrong dates on bills/reminders:** check `TZ` in `compose.yml`.
-- **Forgot the login:** edit `.env`, then `docker compose up -d`.
+- **Forgot the login:** edit `.env`, then `docker compose up -d`. To turn the login off, delete `.env` and run `docker compose up -d`.
+- **Too many wrong passwords:** the sign-in page makes you wait a little longer after each try past five. Restarting the container (`docker compose restart`) clears it.
