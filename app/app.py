@@ -3,21 +3,24 @@
 Flask + SQLite. Amounts are stored as integer cents.
 """
 import csv
+import hmac
 import io
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from flask import Flask, Response, g, jsonify, request, send_file, send_from_directory
+from flask import Flask, Response, g, jsonify, redirect, request, send_file, send_from_directory, session
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 # "today" is your local day (set TZ in compose.yml), not the server's UTC day
@@ -36,6 +39,35 @@ APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024  # largest backup file accepted for restore
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0  # always serve the newest page after an update
+LOGIN_ON = bool(APP_USER and APP_PASSWORD)
+app.config.update(SESSION_COOKIE_NAME="ef_session", SESSION_COOKIE_HTTPONLY=True,
+                  SESSION_COOKIE_SAMESITE="Lax",
+                  SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "") == "1",
+                  PERMANENT_SESSION_LIFETIME=timedelta(days=90))
+
+
+def load_secret_key():
+    """A random key kept next to the database, so sign-ins survive restarts and updates."""
+    path = os.path.join(DATA_DIR, "secret.key")
+    try:
+        with open(path) as f:
+            key = f.read().strip()
+        if key:
+            return key
+    except OSError:
+        pass
+    key = secrets.token_hex(32)
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(key)
+        os.chmod(path, 0o600)
+    except OSError:
+        pass  # read-only data folder: sign-ins last until the next restart
+    return key
+
+
+app.secret_key = load_secret_key()
 SAFETY_DIR = os.path.join(DATA_DIR, "safety-copies")
 KEEP_SAFETY_COPIES = 5
 
@@ -507,19 +539,74 @@ def attach_splits(db, items):
 
 # ---------------------------------------------------------------- auth
 
+_fails = {}  # ip -> (failed tries, time of the last one); slows down password guessing
+OPEN_PATHS = ("/health", "/manifest.webmanifest", "/login", "/api/login", "/api/logout")
+
+
+def signed_in():
+    return not LOGIN_ON or (session.get("user") == APP_USER and session.get("v") == login_version())
+
+
+def login_version():
+    # changing the user or password in .env signs everyone out
+    return hmac.new(app.secret_key.encode(), (APP_USER + "\0" + APP_PASSWORD).encode(), "sha256").hexdigest()[:16]
+
+
 @app.before_request
 def auth_and_recurring():
-    # the health check and the home-screen icon/manifest work without logging in
-    if request.path in ("/health", "/manifest.webmanifest") or request.path.startswith("/static/icon-"):
-        return None
-    if APP_USER and APP_PASSWORD:
-        au = request.authorization
-        if not au or au.username != APP_USER or au.password != APP_PASSWORD:
-            return Response("Login required", 401,
-                            {"WWW-Authenticate": 'Basic realm="Easy Finance"'})
-    if request.path.startswith("/api/"):
+    p = request.path
+    open_ = p in OPEN_PATHS or p.startswith("/static/icon-") or p in ("/static/login.css", "/static/login.js")
+    if not open_ and not signed_in():
+        if p.startswith("/api/"):
+            return jsonify({"error": "Please sign in", "login": True}), 401
+        nxt = request.full_path if request.query_string else p
+        return redirect("/login" + ("?next=" + urllib.parse.quote(nxt, safe="") if p != "/" else ""))
+    if p.startswith("/api/") and p not in OPEN_PATHS:
         apply_recurring(get_db())
     return None
+
+
+@app.get("/login")
+def login_page():
+    if signed_in():
+        return redirect(safe_next(request.args.get("next")))
+    return send_from_directory(app.static_folder, "login.html")
+
+
+def safe_next(nxt):
+    # only go back to a page of this app, never to another site
+    if nxt and nxt.startswith("/") and not nxt.startswith("//") and not nxt.startswith("/\\"):
+        return nxt
+    return "/"
+
+
+@app.post("/api/login")
+def login():
+    if not LOGIN_ON:
+        return {"ok": True}
+    ip = request.remote_addr or ""  # behind a proxy this is the proxy: fine for one household
+    tries, last = _fails.get(ip, (0, 0.0))
+    wait = int(min(300, 2 ** (tries - 4) * 15) - (time.time() - last)) if tries >= 5 else 0
+    if wait > 0:
+        return jsonify({"error": f"Too many tries. Wait {wait} seconds and try again."}), 429
+    b = request.get_json(silent=True) or {}
+    user, pw = str(b.get("username", "")), str(b.get("password", ""))
+    ok = hmac.compare_digest(user.encode(), APP_USER.encode()) & hmac.compare_digest(pw.encode(), APP_PASSWORD.encode())
+    if not ok:
+        _fails[ip] = (tries + 1, time.time())
+        time.sleep(0.4)
+        return jsonify({"error": "That username or password isn't right."}), 401
+    _fails.pop(ip, None)
+    session.clear()
+    session["user"], session["v"] = APP_USER, login_version()
+    session.permanent = bool(b.get("remember", True))
+    return {"ok": True, "next": safe_next(b.get("next"))}
+
+
+@app.post("/api/logout")
+def logout():
+    session.clear()
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------- pages
@@ -566,6 +653,7 @@ def public_settings(db):
     out["splitwise_connected"] = "1" if key else ""
     out["splitwise_key_hint"] = ("••••" + key[-4:]) if key else ""
     maybe_auto_sync(key, out.get("splitwise_last_sync", ""))
+    out["login_on"] = "1" if LOGIN_ON else ""
     return out
 
 
@@ -1414,7 +1502,7 @@ def delete_row(table, rid):
 def save_settings():
     db = get_db()
     for k, v in body().items():
-        if k in ("splitwise_connected", "splitwise_key_hint"):
+        if k in ("splitwise_connected", "splitwise_key_hint", "login_on"):
             continue
         db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (k, str(v).strip() if k == SW_KEY else str(v)))
         if k in (SW_KEY, "splitwise_since"):  # new key or start date: next sync starts over
