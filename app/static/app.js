@@ -21,6 +21,10 @@ async function api(path, opts = {}) {
   }
   const r = await fetch(path, o);
   const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && data.login) { // signed out (or the password changed): go to the sign-in page
+    location.replace("/login?next=" + encodeURIComponent(location.pathname + location.search + location.hash));
+    throw new Error("Please sign in");
+  }
   if (!r.ok) throw new Error(data.error || r.statusText);
   return data;
 }
@@ -123,10 +127,11 @@ const accById = (id) => S.accounts.find((a) => a.id === id);
 const fmtDate = (d) => new Date(d + "T00:00").toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
 /* ---------------------------------------------------------------- confirm box (no browser pop-ups) */
-function ask(msg) {
+function ask(msg, yes = "Yes, delete") {
   return new Promise((resolve) => {
     const d = $("#askDialog");
     $("#askMsg").textContent = msg;
+    $("#askYes").textContent = yes;
     const done = (v) => { d.close(); resolve(v); };
     $("#askYes").onclick = () => done(true);
     $("#askNo").onclick = () => done(false);
@@ -1041,7 +1046,8 @@ V.settings = async (el) => {
     <div class="card settings-card"><h3>General</h3><label>Currency symbol<input id="setCur" value="${esc(cur())}" maxlength="4" style="width:80px"></label>
       <div class="list-item"><span class="grow">Categories &amp; sub-categories</span><a class="btn" href="#categories">Manage categories</a></div>
       <div class="list-item"><span class="grow">Round ＋ button<br><small>Drag it anywhere on the screen. This puts it back at the bottom middle.</small></span><button class="btn" id="fabReset">Reset position</button></div>
-      <div class="list-item"><span class="grow">Use it like an app<br><small>iPhone: Share → Add to Home Screen. Android: ⋮ menu → Add to Home screen.</small></span></div></div>
+      <div class="list-item"><span class="grow">Use it like an app<br><small>iPhone: Share → Add to Home Screen. Android: ⋮ menu → Add to Home screen.</small></span></div>
+      ${S.settings.login_on ? `<div class="list-item"><span class="grow">Sign out<br><small>You'll need your username and password to come back in on this device.</small></span><button class="btn" id="signOut">Sign out</button></div>` : ""}</div>
     <div class="card"><h3>Accounts</h3><div class="list-item"><span class="grow">Bank accounts, credit cards, cash…<br><small>${S.accounts.map((a) => esc(a.name)).join(" · ")}</small></span><a class="btn" href="#accounts">Manage accounts</a></div></div>
     <div class="card settings-card" id="applePayCard"><h3>Apple Pay → Easy Finance <small>one-time setup on your iPhone, about 2 minutes</small></h3>
       <p class="muted" style="margin-top:0">After you pay with Apple Pay, your iPhone opens Easy Finance with the expense already filled in. You check it and tap <b>Save</b>.</p>
@@ -1103,6 +1109,10 @@ V.settings = async (el) => {
   }));
   $("#apTry").addEventListener("click", () => openFromPayment({ amount: "$54.20", merchant: "PETRO-CANADA #0042", card: S.accounts.find((a) => a.kind === "credit")?.wallet_name || S.accounts.find((a) => a.kind === "credit")?.name || "Visa" }));
   $("#fabReset").addEventListener("click", () => { Fab.reset(); toast("＋ button moved back"); });
+  $("#signOut")?.addEventListener("click", async () => {
+    if (!(await ask("Sign out of Easy Finance on this device?", "Sign out"))) return;
+    try { await fetch("/api/logout", { method: "POST" }); } finally { location.replace("/login"); }
+  });
   bindSwCard(el);
   $("#setCur").addEventListener("change", async (e) => { await api("/api/settings", { method: "PUT", body: { currency: e.target.value || "$" } }); await loadMeta(); toast("Saved"); });
   // restore from a backup file
