@@ -998,14 +998,15 @@ V.friends = async (el) => {
   const sw = S.settings.splitwise_connected === "1";
   const row = (f) => `<div class="list-item friend-row" data-friend="${f.id}" tabindex="0">
       <span class="avatar" style="background:${esc(f.color || "#22c55e")}">${esc(f.name.slice(0, 1).toUpperCase())}</span>
-      <span class="grow"><b>${esc(f.name)}</b>${f.splitwise_id ? ' <span class="pill">Splitwise</span>' : ""}<br><small>${f.balance > 0 ? "owes you" : f.balance < 0 ? "you owe" : "settled up"}</small></span>
+      <span class="grow"><b>${esc(f.name)}</b>${f.splitwise_id ? ' <span class="pill">Splitwise</span>' : ""}<br><small>${f.balance > 0 ? "owes you" : f.balance < 0 ? "you owe" : swOther(f) ? `nothing in ${esc(swCur())}` : "settled up"}</small>${swOtherLines(f)}</span>
       <b class="num ${f.balance > 0 ? "pos" : f.balance < 0 ? "neg" : "muted"}">${money(Math.abs(f.balance))}</b>
       ${f.balance ? `<button type="button" class="btn small" data-settle="${f.id}">Settle up</button>` : ""}</div><div class="friend-detail" data-detail="${f.id}" hidden></div>`;
   el.innerHTML = `<div class="grid kpis two">
       <div class="card kpi"><div class="label">Friends owe you</div><div class="value pos">${money(d.owed_to_me)}</div></div>
       <div class="card kpi"><div class="label">You owe friends</div><div class="value ${d.i_owe ? "neg" : ""}">${money(d.i_owe)}</div></div></div>
     <div class="card sw-strip">${sw
-      ? `<span class="grow">🔗 Splitwise connected${S.settings.splitwise_last_sync ? ` · synced ${esc(swWhen(S.settings.splitwise_last_sync))}` : ""}${S.settings.splitwise_last_error ? `<br><small class="warn-text">${esc(S.settings.splitwise_last_error)}</small>` : ""}</span><button type="button" class="btn small" id="swSyncNow">Sync now</button>`
+      ? `<span class="grow">🔗 Splitwise connected${S.settings.splitwise_last_sync ? ` · synced ${esc(swWhen(S.settings.splitwise_last_sync))}` : ""}${S.settings.splitwise_last_error ? `<br><small class="warn-text">${esc(S.settings.splitwise_last_error)}</small>` : ""}</span><button type="button" class="btn small" id="swSyncNow">Sync now</button>
+        <label class="sw-cur">Splitwise currency<select id="swCurrency">${swCurrencyOptions()}</select></label>`
       : `<span class="grow">Use Splitwise? Connect it and your Splitwise bills come in by themselves.</span><a class="btn small" href="#settings" id="swGo">Connect</a>`}</div>
     <div class="card"><h3>Friends</h3>
       ${active.length ? active.map(row).join("") : `<div class="empty">No friends yet. Add one here, or turn on <b>Split with friends</b> when you add an expense.</div>`}
@@ -1015,6 +1016,15 @@ V.friends = async (el) => {
     <p class="muted small-print">Splitting a bill: tap ＋, enter the full amount, turn on <b>Split with friends</b>. Your account goes down by what you paid; only your share counts as spending.</p>`;
   $("#swGo")?.addEventListener("click", () => { S.scrollTo = "swCard"; });
   $("#swSyncNow")?.addEventListener("click", (e) => swSync(e.target));
+  $("#swCurrency")?.addEventListener("change", async (e) => {
+    const v = e.target.value;
+    try { await api("/api/settings", { method: "PUT", body: { splitwise_currency: v } }); } catch (err) { return toast(err.message); }
+    S.settings.splitwise_currency = v;
+    e.target.disabled = true;
+    try { await api("/api/splitwise/sync", { method: "POST" }); } catch { /* balances refresh on the next sync */ }
+    await loadMeta(); render();
+    toast(`Splitwise now uses ${v || S.settings.splitwise_account_currency || "your Splitwise currency"}. Balances updated. To change a bill already sent, open it and tap Save.`);
+  });
   $("#addFriendForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     try { await api("/api/friends", { method: "POST", body: { name: $("#newFriendName").value, color: PALETTE[d.friends.length % PALETTE.length] } }); toast("Friend added"); render(); }
@@ -1054,6 +1064,23 @@ async function toggleFriend(el, f) {
     if (!(await ask(`Delete ${f.name}? What they owe (or you owe them) is forgotten. Your own spending stays as it is.`))) return;
     await api(`/api/friends/${f.id}`, { method: "DELETE" }); toast("Deleted"); await loadMeta(); render();
   });
+}
+/** The currency Splitwise balances here are in. */
+function swCur() { return S.settings.splitwise_currency || S.settings.splitwise_account_currency || "CAD"; }
+/** A friend's Splitwise balances in other currencies: {USD: 1200} (positive = they owe you). */
+function swOther(f) { try { const o = JSON.parse(f.sw_other || "{}"); return Object.keys(o).length ? o : null; } catch { return null; } }
+function swOtherLines(f) {
+  const o = swOther(f);
+  if (!o) return "";
+  return Object.entries(o).map(([c, a]) => `<br><small class="${a > 0 ? "pos" : "neg"}">${a > 0 ? "also owes you" : "you also owe"} ${esc(c)} ${(Math.abs(a) / 100).toFixed(2)}</small>`).join("");
+}
+const SW_CURRENCIES = [["CAD", "Canadian dollar"], ["USD", "US dollar"], ["EUR", "Euro"], ["GBP", "British pound"], ["INR", "Indian rupee"], ["AUD", "Australian dollar"], ["NZD", "New Zealand dollar"], ["JPY", "Japanese yen"], ["CNY", "Chinese yuan"], ["MXN", "Mexican peso"], ["CHF", "Swiss franc"], ["AED", "UAE dirham"], ["SGD", "Singapore dollar"], ["HKD", "Hong Kong dollar"], ["PHP", "Philippine peso"], ["PKR", "Pakistani rupee"], ["BDT", "Bangladeshi taka"], ["LKR", "Sri Lankan rupee"], ["NPR", "Nepalese rupee"]];
+/** Options for the Splitwise currency picker: "same as my Splitwise account" plus common currencies. */
+function swCurrencyOptions() {
+  const cur = (S.settings.splitwise_currency || "").toUpperCase(), acct = S.settings.splitwise_account_currency || "";
+  const list = SW_CURRENCIES.some(([c]) => c === cur) || !cur ? SW_CURRENCIES : [[cur, cur], ...SW_CURRENCIES];
+  return `<option value="">Same as Splitwise${acct ? ` (${esc(acct)})` : ""}</option>` +
+    list.map(([c, n]) => `<option value="${c}" ${c === cur ? "selected" : ""}>${c} – ${esc(n)}</option>`).join("");
 }
 function swWhen(iso) { const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }); }
 async function swSync(btn) {
@@ -1237,7 +1264,7 @@ function swCard() {
       <label>Bring in bills from<input type="date" id="swSince"></label></div>
     ${on ? "" : `<button type="button" class="btn primary" id="swConnect">Connect &amp; sync</button>`}
     ${on ? `<label class="check-row"><input type="checkbox" id="swPush" ${S.settings.splitwise_push !== "0" ? "checked" : ""}> <span>Send bills I add here to Splitwise<br><small>Splits and settle-ups with your Splitwise friends go to Splitwise right away. Edits and deletes follow.</small></span></label>` : ""}
-    <p class="muted small-print">Each Splitwise bill comes in once: what you paid leaves the account above, only your share counts as spending, and the rest shows on <a href="#friends">Friends</a>. Payments in Splitwise become settle-ups. Edits and deletes in Splitwise follow along. It syncs by itself when you open the app (at most once an hour). Bills you split here with friends marked <span class="pill">Splitwise</span> are sent to Splitwise too. Friends you added only in Easy Finance stay here. Your key stays on your server.</p></div>`;
+    <p class="muted small-print">Each Splitwise bill comes in once: what you paid leaves the account above, only your share counts as spending, and the rest shows on <a href="#friends">Friends</a>. Payments in Splitwise become settle-ups. Edits and deletes in Splitwise follow along. It syncs by itself when you open the app (at most every 15 minutes). Bills you split here with friends marked <span class="pill">Splitwise</span> are sent to Splitwise too. Friends you added only in Easy Finance stay here. Your key stays on your server.</p></div>`;
 }
 function bindSwCard(el) {
   const acc = $("#swAcc", el), since = $("#swSince", el), key = $("#swKey", el);
