@@ -107,12 +107,13 @@ Easy Finance keeps your bills in step with Splitwise, both ways.
 
 Each Splitwise bill comes in once: what you paid leaves that account, only your share counts as spending,
 and each friend's balance matches Splitwise. Payments in Splitwise become settle-ups, and edits and deletes
-in Splitwise follow along. It syncs when you open the app (at most once an hour) or when you tap **Sync now**.
+in Splitwise follow along. It syncs when you open the app (at most every 15 minutes) or when you tap **Sync now**.
 
 Bills you add in Easy Finance go to Splitwise too: split a bill with a friend marked **Splitwise** (or record
 a settle-up with them) and it appears in Splitwise right away. Edits and deletes follow. Friends you added only in
 Easy Finance stay here. If Splitwise can't be reached, the change waits and is sent on the next sync. You can
 turn this off in **Settings → Splitwise → Send bills I add here to Splitwise**.
+Pick the currency bills are sent in on **Friends & Splits → Splitwise currency** (by default, your Splitwise account's currency).
 
 The server needs internet access to reach Splitwise; your key is stored only in your own database.
 
