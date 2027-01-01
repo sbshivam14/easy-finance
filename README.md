@@ -1,7 +1,7 @@
 # Easy Finance
 
 Self-hosted, black-and-green money tracker: income and expenses, budgets, net worth, alerts, Apple Pay,
-and split bills with friends (with optional Splitwise sync).
+and split bills with friends (with optional two-way Splitwise sync).
 It runs as one small Docker container (about 70 MB of memory) and keeps everything in one SQLite file on your own server.
 
 In the steps below, replace `<server-ip>` with the address of the machine that runs Docker (for example `192.168.1.50`).
@@ -97,7 +97,7 @@ moves in or out of the account you pick, but it isn't counted as income or spend
 
 ### Splitwise (optional)
 
-Easy Finance can bring in your Splitwise bills by itself.
+Easy Finance keeps your bills in step with Splitwise, both ways.
 
 1. On a computer, open **secure.splitwise.com/apps** and sign in.
 2. Click **Register your application**. Name: *Easy Finance*, Homepage URL: *http://localhost*. Save.
@@ -108,6 +108,12 @@ Easy Finance can bring in your Splitwise bills by itself.
 Each Splitwise bill comes in once: what you paid leaves that account, only your share counts as spending,
 and each friend's balance matches Splitwise. Payments in Splitwise become settle-ups, and edits and deletes
 in Splitwise follow along. It syncs when you open the app (at most once an hour) or when you tap **Sync now**.
+
+Bills you add in Easy Finance go to Splitwise too: split a bill with a friend marked **Splitwise** (or record
+a settle-up with them) and it appears in Splitwise right away. Edits and deletes follow. Friends you added only in
+Easy Finance stay here. If Splitwise can't be reached, the change waits and is sent on the next sync. You can
+turn this off in **Settings → Splitwise → Send bills I add here to Splitwise**.
+
 The server needs internet access to reach Splitwise; your key is stored only in your own database.
 
 ---
