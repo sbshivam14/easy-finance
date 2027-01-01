@@ -100,7 +100,8 @@ CREATE TABLE IF NOT EXISTS friends (
   color TEXT DEFAULT '#22c55e',
   splitwise_id TEXT,
   opening_cents INTEGER DEFAULT 0,
-  archived INTEGER DEFAULT 0
+  archived INTEGER DEFAULT 0,
+  sw_other TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS tx_splits (
   tx_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
@@ -283,6 +284,8 @@ def migrate(db):
         if name not in tc:
             db.execute(f"ALTER TABLE transactions ADD COLUMN {name} INTEGER DEFAULT 0")
     db.executescript(FRIENDS_SCHEMA)
+    if "sw_other" not in cols("friends"):
+        db.execute("ALTER TABLE friends ADD COLUMN sw_other TEXT DEFAULT ''")
     ac = cols("accounts")
     if "limit_cents" not in ac:
         db.execute("ALTER TABLE accounts ADD COLUMN limit_cents INTEGER DEFAULT 0")
@@ -1551,7 +1554,7 @@ def save_settings():
 
 SW_URL = os.environ.get("SPLITWISE_URL", "https://secure.splitwise.com/api/v3.0").rstrip("/")
 SW_KEY = "splitwise_key"
-SW_AUTO_MINUTES = 60
+SW_AUTO_MINUTES = 15
 _sw_lock = threading.Lock()
 
 # Splitwise category name -> Easy Finance category name
@@ -1783,11 +1786,19 @@ def splitwise_sync(db):
             synced = db.execute("SELECT COALESCE(SUM(s.amount_cents),0) FROM tx_splits s JOIN transactions t"
                                 " ON t.id=s.tx_id WHERE s.friend_id=? AND t.splitwise_id IS NOT NULL",
                                 (fid,)).fetchone()[0]
-            db.execute("UPDATE friends SET opening_cents=? WHERE id=?", (target - synced, fid))
+            # balances in other currencies can't be added to this one: keep them to show next to the friend
+            other = {}
+            for b in f.get("balance") or []:
+                c, a = (b.get("currency_code") or "").upper(), cents(b.get("amount"))
+                if c and c != cfg["currency"] and a:
+                    other[c] = other.get(c, 0) + a
+            db.execute("UPDATE friends SET opening_cents=?, sw_other=? WHERE id=?",
+                       (target - synced, json.dumps(other) if other else "", fid))
         counts["friends"] = len(friends)
         now = datetime.now(LOCAL_TZ).isoformat(timespec="seconds")
         for k, v in (("splitwise_cursor", newest or ""), ("splitwise_last_sync", now),
-                     ("splitwise_last_error", pushed["error"] and "Couldn't send a bill to Splitwise: " + pushed["error"]), ("splitwise_user", sw_name(me_user)),
+                     ("splitwise_last_error", pushed["error"] and "Couldn't send a bill to Splitwise: " + pushed["error"]),
+                     ("splitwise_account_currency", (me_user.get("default_currency") or "").upper()), ("splitwise_user", sw_name(me_user)),
                      ("splitwise_last_result", json.dumps(counts))):
             db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (k, v))
         db.commit()
@@ -1984,7 +1995,7 @@ def run_sync_logged(db):
 
 
 def maybe_auto_sync(key, last):
-    """Opening the app syncs in the background if the last sync is over an hour old."""
+    """Opening the app syncs in the background if the last sync is over 15 minutes old."""
     if not key or app.config.get("TESTING_NO_AUTOSYNC"):
         return
     try:
