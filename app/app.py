@@ -86,7 +86,9 @@ TX_TABLE = """CREATE TABLE IF NOT EXISTS transactions (
   created_at TEXT DEFAULT CURRENT_TIMESTAMP,
   to_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
   share_cents INTEGER,
-  splitwise_id TEXT
+  splitwise_id TEXT,
+  sw_dirty INTEGER DEFAULT 0,
+  sw_full INTEGER DEFAULT 0
 );"""
 
 # Friends you split bills with. A transaction's split rows say, per friend, how much of it they
@@ -108,6 +110,7 @@ CREATE TABLE IF NOT EXISTS tx_splits (
 );
 CREATE INDEX IF NOT EXISTS idx_splits_friend ON tx_splits(friend_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_splitwise ON transactions(splitwise_id) WHERE splitwise_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS sw_deleted (splitwise_id TEXT PRIMARY KEY);
 """
 
 SCHEMA = """
@@ -265,7 +268,7 @@ def migrate(db):
     if "'settle'" not in tx_sql:  # rebuild to allow new types (SQLite can't alter a CHECK)
         keep = ",".join(c for c in ("id", "date", "type", "amount_cents", "category_id", "account_id",
                                     "description", "tags", "recurring_id", "created_at", "to_account_id",
-                                    "share_cents", "splitwise_id") if c in cols("transactions"))
+                                    "share_cents", "splitwise_id", "sw_dirty", "sw_full") if c in cols("transactions"))
         db.commit()
         db.execute("PRAGMA legacy_alter_table=ON")  # don't repoint other tables at the old copy
         db.execute("ALTER TABLE transactions RENAME TO transactions_old")
@@ -275,6 +278,10 @@ def migrate(db):
             "DROP TABLE transactions_old;"
             "CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(date);")
         db.execute("PRAGMA legacy_alter_table=OFF")
+    tc = cols("transactions")
+    for name in ("sw_dirty", "sw_full"):
+        if name not in tc:
+            db.execute(f"ALTER TABLE transactions ADD COLUMN {name} INTEGER DEFAULT 0")
     db.executescript(FRIENDS_SCHEMA)
     ac = cols("accounts")
     if "limit_cents" not in ac:
@@ -691,8 +698,10 @@ def trend_buckets(db, month, rng):
     end = min(date.fromisoformat(f"{month}-{days_in_month(month):02d}"), local_today())  # no future days
     months = {"1m": 1, "3m": 3, "6m": 6, "1y": 12, "3y": 36}[rng]
     start = date.fromisoformat(f"{shift_month(month, -(months - 1))}-01")
-    if rng == "3y":  # start on a quarter boundary
-        start = start.replace(month=(start.month - 1) // 3 * 3 + 1)
+    if rng == "3y":  # 12 whole quarters, ending with the quarter `month` is in
+        y, m = int(month[:4]), int(month[5:7])
+        q_first = f"{y}-{(m - 1) // 3 * 3 + 1:02d}"
+        start = date.fromisoformat(f"{shift_month(q_first, -33)}-01")
     daily = {}
     for r in db.execute(
             "SELECT date, type, SUM(" + amt("") + ") s FROM transactions WHERE date BETWEEN ? AND ?"
@@ -1206,8 +1215,9 @@ def add_tx():
         "INSERT INTO transactions(date,type,amount_cents,category_id,account_id,description,tags,"
         "to_account_id,share_cents) VALUES (?,?,?,?,?,?,?,?,?)", v)
     save_splits(db, cur.lastrowid, parts)
+    queued = sw_mark(db, cur.lastrowid)
     db.commit()
-    return {"id": cur.lastrowid}, 201
+    return {"id": cur.lastrowid, "splitwise": sw_push_now(db, cur.lastrowid) if queued else None}, 201
 
 
 @app.put("/api/transactions/<int:tid>")
@@ -1221,16 +1231,21 @@ def edit_tx(tid):
         "UPDATE transactions SET date=?,type=?,amount_cents=?,category_id=?,account_id=?,"
         "description=?,tags=?,to_account_id=?,share_cents=? WHERE id=?", v + (tid,))
     save_splits(db, tid, parts)
+    queued = sw_mark(db, tid)
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "splitwise": sw_push_now(db, tid) if queued else None}
 
 
 @app.delete("/api/transactions/<int:tid>")
 def del_tx(tid):
     db = get_db()
+    r = db.execute("SELECT splitwise_id FROM transactions WHERE id=?", (tid,)).fetchone()
+    queued = bool(r and r[0] and sw_push_on(db))
+    if queued:
+        db.execute("INSERT OR IGNORE INTO sw_deleted VALUES (?)", (r[0],))
     db.execute("DELETE FROM transactions WHERE id=?", (tid,))
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "splitwise": sw_push_now(db, None) if queued else None}
 
 
 # ---------------------------------------------------------------- friends (split bills)
@@ -1331,8 +1346,9 @@ def settle_friend(fid):
         "INSERT INTO transactions(date,type,amount_cents,category_id,account_id,description,tags,"
         "to_account_id,share_cents) VALUES (?,?,?,?,?,?,?,?,?)", v)
     save_splits(db, cur.lastrowid, parts)
+    queued = sw_mark(db, cur.lastrowid)
     db.commit()
-    return {"id": cur.lastrowid}, 201
+    return {"id": cur.lastrowid, "splitwise": sw_push_now(db, cur.lastrowid) if queued else None}, 201
 
 
 # Generic CRUD for the simple tables
@@ -1556,13 +1572,30 @@ class SplitwiseError(Exception):
 
 
 def sw_get(key, path, params=None):
+    return sw_call(key, path, params)
+
+
+def sw_call(key, path, params=None, data=None, ok404=False):
+    """GET (or POST when data is given) to Splitwise; returns the JSON answer."""
     url = SW_URL + path + ("?" + urllib.parse.urlencode(params) if params else "")
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}",
-                                                "User-Agent": "EasyFinance/1.0"})
+    headers = {"Authorization": f"Bearer {key}", "User-Agent": "EasyFinance/1.0"}
+    payload = None
+    if data is not None:
+        payload = json.dumps(data).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST" if data is not None else "GET")
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
-            return json.loads(r.read().decode("utf-8"))
+            return json.loads(r.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as e:
+        if e.code == 404 and ok404:
+            return {"not_found": True}
+        if e.code in (400, 422) and data is not None:
+            try:
+                msg = sw_errors(json.loads(e.read().decode("utf-8")))
+            except ValueError:
+                msg = ""
+            raise SplitwiseError(f"Splitwise didn't accept it: {msg or 'error ' + str(e.code)}") from e
         if e.code in (401, 403):
             raise SplitwiseError("Splitwise didn't accept the API key. Check it and try again.") from e
         raise SplitwiseError(f"Splitwise answered with error {e.code}. Try again later.") from e
@@ -1625,7 +1658,12 @@ def sw_category(db, e):
 
 def sw_apply(db, e, me, cfg, cache, counts):
     sid = str(e["id"])
-    old = db.execute("SELECT id FROM transactions WHERE splitwise_id=?", (sid,)).fetchone()
+    if db.execute("SELECT 1 FROM sw_deleted WHERE splitwise_id=?", (sid,)).fetchone():
+        return None  # deleted here; the delete is on its way to Splitwise
+    old = db.execute("SELECT id, sw_dirty, category_id, account_id, tags FROM transactions"
+                     " WHERE splitwise_id=?", (sid,)).fetchone()
+    if old and old["sw_dirty"]:
+        return None  # edited here and not sent yet: the local version wins
 
     def drop():
         if old:
@@ -1668,16 +1706,26 @@ def sw_apply(db, e, me, cfg, cache, counts):
         if paid:
             amount, share, acc = paid, owed, cfg["account"]
         else:  # someone else paid: nothing left your accounts
-            amount, share, acc = owed, owed, None
-    vals = (day, typ, amount, cat, acc, desc, "splitwise", share)
+            amount, share, acc = cents(e.get("cost")) or owed, owed, None
+    cost = cents(e.get("cost"))
+    # Easy Finance knows every share (so edits here can change amounts in Splitwise) when it's
+    # just you and one friend, or you paid the whole bill and everyone else is in the split.
+    full = 1 if (len(users) == 2 and paid in (0, cost)) or (paid == cost and len(parts) == len(users) - 1) else 0
+    tags = "splitwise"
+    if old:  # keep what you chose here: category, account and tags
+        cat = old["category_id"] if old["category_id"] and typ == "expense" else cat
+        if acc and old["account_id"]:
+            acc = old["account_id"]
+        tags = old["tags"] or tags
+    vals = (day, typ, amount, cat, acc, desc, tags, share, full)
     if old:
-        tid = old[0]
+        tid = old["id"]
         db.execute("UPDATE transactions SET date=?,type=?,amount_cents=?,category_id=?,account_id=?,"
-                   "description=?,tags=?,share_cents=? WHERE id=?", vals + (tid,))
+                   "description=?,tags=?,share_cents=?,sw_full=? WHERE id=?", vals + (tid,))
         counts["updated"] += 1
     else:
         tid = db.execute("INSERT INTO transactions(date,type,amount_cents,category_id,account_id,"
-                         "description,tags,share_cents,splitwise_id) VALUES (?,?,?,?,?,?,?,?,?)",
+                         "description,tags,share_cents,sw_full,splitwise_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
                          vals + (sid,)).lastrowid
         counts["added"] += 1
     save_splits(db, tid, [(f, c) for f, c in parts.items() if c])
@@ -1693,6 +1741,9 @@ def splitwise_sync(db):
     me = str(me_user.get("id") or "")
     if not me:
         raise SplitwiseError("Splitwise didn't say who you are.")
+    db.execute("INSERT OR REPLACE INTO settings VALUES ('splitwise_user_id', ?)", (me,))
+    db.commit()
+    pushed = sw_push_pending(db, key, me, me_user.get("default_currency"))
     acc = setting(db, "splitwise_account_id")
     cfg = {"since": setting(db, "splitwise_since") or f"{local_today().year}-01-01",
            "currency": (setting(db, "splitwise_currency") or me_user.get("default_currency") or "CAD").upper(),
@@ -1716,7 +1767,7 @@ def splitwise_sync(db):
         if len(batch) < 100 or offset > 50_000:
             break
         offset += 100
-    counts = {"added": 0, "updated": 0, "removed": 0, "friends": 0}
+    counts = {"added": 0, "updated": 0, "removed": 0, "friends": 0, "sent": pushed["sent"]}
     cache = {}
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -1736,7 +1787,7 @@ def splitwise_sync(db):
         counts["friends"] = len(friends)
         now = datetime.now(LOCAL_TZ).isoformat(timespec="seconds")
         for k, v in (("splitwise_cursor", newest or ""), ("splitwise_last_sync", now),
-                     ("splitwise_last_error", ""), ("splitwise_user", sw_name(me_user)),
+                     ("splitwise_last_error", pushed["error"] and "Couldn't send a bill to Splitwise: " + pushed["error"]), ("splitwise_user", sw_name(me_user)),
                      ("splitwise_last_result", json.dumps(counts))):
             db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (k, v))
         db.commit()
@@ -1744,6 +1795,181 @@ def splitwise_sync(db):
         db.rollback()
         raise
     return counts
+
+
+# ---- sending bills made here to Splitwise
+
+def sw_errors(res):
+    """Splitwise reports problems as {"errors": {...}} even on success codes; flatten to text."""
+    err = (res or {}).get("errors") or {}
+    if isinstance(err, dict):
+        out = []
+        for v in err.values():
+            out += v if isinstance(v, list) else [v]
+        return "; ".join(str(x) for x in out if x)
+    if isinstance(err, list):
+        return "; ".join(str(x) for x in err if x)
+    return str(err)
+
+
+def sw_push_on(db):
+    return bool(setting(db, SW_KEY)) and setting(db, "splitwise_push") != "0"
+
+
+def sw_mark(db, tid):
+    """After a save: mark the bill to be sent if it involves a Splitwise friend (or came from there)."""
+    if not sw_push_on(db):
+        return False
+    t = db.execute("SELECT type, splitwise_id FROM transactions WHERE id=?", (tid,)).fetchone()
+    linked = db.execute("SELECT 1 FROM tx_splits s JOIN friends f ON f.id=s.friend_id"
+                        " WHERE s.tx_id=? AND f.splitwise_id IS NOT NULL LIMIT 1", (tid,)).fetchone()
+    if not t or not (t["splitwise_id"] or (linked and t["type"] in ("expense", "settle"))):
+        return False
+    db.execute("UPDATE transactions SET sw_dirty=1 WHERE id=?", (tid,))
+    return True
+
+
+def money_str(c):
+    return f"{c / 100:.2f}"
+
+
+def sw_plan(db, t, me, currency):
+    """Splitwise fields for a bill made here, or None if it has no Splitwise friend in it."""
+    linked = [(int(r["splitwise_id"]), r["amount_cents"]) for r in db.execute(
+        "SELECT f.splitwise_id, s.amount_cents FROM tx_splits s JOIN friends f ON f.id=s.friend_id"
+        " WHERE s.tx_id=? AND f.splitwise_id IS NOT NULL AND s.amount_cents<>0", (t["id"],))]
+    if not linked:
+        return None
+    me = int(me)
+    if t["type"] == "settle":
+        sid, c = linked[0]
+        cost = abs(c)
+        users = [(sid, cost, 0), (me, 0, cost)] if c < 0 else [(me, cost, 0), (sid, 0, cost)]
+    elif t["type"] == "expense":
+        cost = t["amount_cents"]
+        payers = [x for x in linked if x[1] < 0]
+        if payers:  # a friend paid; you owe them your share
+            sid, c = payers[0]
+            mine = -c
+            users = [(sid, cost, cost - mine), (me, 0, mine)]
+        else:  # you paid; friends owe you their part (friends not on Splitwise count as yours there)
+            theirs = sum(c for _, c in linked)
+            users = [(me, cost, cost - theirs)] + [(sid, 0, c) for sid, c in linked]
+    else:
+        return None
+    if cost <= 0:
+        return None
+    y, m, d = (int(x) for x in t["date"].split("-"))
+    cat = db.execute("SELECT name FROM categories WHERE id=?", (t["category_id"],)).fetchone() if t["category_id"] else None
+    desc = (t["description"] or (cat[0] if cat else "") or ("Payment" if t["type"] == "settle" else "Expense")).strip()
+    plan = {"cost": money_str(cost), "description": desc[:200], "currency_code": currency,
+            "date": datetime(y, m, d, 12, tzinfo=LOCAL_TZ).isoformat(), "group_id": 0,
+            "payment": t["type"] == "settle"}
+    for i, (uid, paid, owed) in enumerate(users):
+        plan[f"users__{i}__user_id"] = uid
+        plan[f"users__{i}__paid_share"] = money_str(paid)
+        plan[f"users__{i}__owed_share"] = money_str(owed)
+    return plan
+
+
+def sw_push_one(db, key, me, currency, tid):
+    t = db.execute("SELECT * FROM transactions WHERE id=?", (tid,)).fetchone()
+    if not t:
+        return
+    plan = sw_plan(db, t, me, currency)
+    sid = t["splitwise_id"]
+    if sid and not t["sw_full"]:
+        # a bigger Splitwise bill: only the wording and date change from here; amounts come back on sync
+        plan = {"description": (t["description"] or "Expense")[:200],
+                "date": datetime(*(int(x) for x in t["date"].split("-")), 12, tzinfo=LOCAL_TZ).isoformat()}
+    if plan is None:
+        if sid:  # no Splitwise friend left in it: take it off Splitwise
+            sw_call(key, f"/delete_expense/{sid}", data={}, ok404=True)
+            db.execute("UPDATE transactions SET splitwise_id=NULL, sw_full=0, tags=TRIM(REPLACE(tags,'splitwise',''),',')"
+                       " WHERE id=?", (tid,))
+        db.execute("UPDATE transactions SET sw_dirty=0 WHERE id=?", (tid,))
+        db.commit()
+        return
+    if sid:
+        res = sw_call(key, f"/update_expense/{sid}", data=plan, ok404=True)
+        if res.get("not_found"):  # gone from Splitwise: send it again as new
+            sid = None
+    if not sid:
+        res = sw_call(key, "/create_expense", data=plan)
+    msg = sw_errors(res)
+    if msg:
+        raise SplitwiseError(f"Splitwise didn't accept it: {msg}")
+    exp = (res.get("expenses") or [{}])[0]
+    if not sid:
+        new = str(exp.get("id") or "")
+        if not new:
+            raise SplitwiseError("Splitwise didn't return the new bill.")
+        db.execute("UPDATE transactions SET splitwise_id=?, sw_full=1 WHERE id=?", (new, tid))
+    db.execute("UPDATE transactions SET sw_dirty=0 WHERE id=?", (tid,))
+    db.commit()
+
+
+def sw_push_pending(db, key=None, me=None, currency=None):
+    """Send every waiting change. Call with _sw_lock held. Returns {"sent", "error"}."""
+    out = {"sent": 0, "error": ""}
+    key = key or setting(db, SW_KEY)
+    if not key:
+        return out
+    dels = [r[0] for r in db.execute("SELECT splitwise_id FROM sw_deleted")]
+    dirty = [r[0] for r in db.execute("SELECT id FROM transactions WHERE sw_dirty=1 ORDER BY id")]
+    if not dels and not dirty:
+        return out
+    if not me:
+        me = setting(db, "splitwise_user_id")
+    if not me or not currency:
+        u = (sw_get(key, "/get_current_user") or {}).get("user") or {}
+        me = me or str(u.get("id") or "")
+        currency = currency or u.get("default_currency")
+        if me:
+            db.execute("INSERT OR REPLACE INTO settings VALUES ('splitwise_user_id', ?)", (me,))
+            db.commit()
+    currency = (setting(db, "splitwise_currency") or currency or "CAD").upper()
+    for sid in dels:
+        try:
+            res = sw_call(key, f"/delete_expense/{sid}", data={}, ok404=True)
+            msg = "" if res.get("not_found") else sw_errors(res)
+            if msg:
+                raise SplitwiseError(f"Splitwise didn't delete it: {msg}")
+            db.execute("DELETE FROM sw_deleted WHERE splitwise_id=?", (sid,))
+            db.commit()
+            out["sent"] += 1
+        except SplitwiseError as e:
+            out["error"] = str(e)
+    for tid in dirty:
+        try:
+            sw_push_one(db, key, me, currency, tid)
+            out["sent"] += 1
+        except SplitwiseError as e:
+            db.rollback()
+            out["error"] = str(e)
+    return out
+
+
+def sw_push_now(db, tid):
+    """Send right after a save so the answer can say whether it reached Splitwise."""
+    if not _sw_lock.acquire(timeout=25):
+        return {"ok": False, "error": "Splitwise is busy syncing; it will be sent on the next sync."}
+    try:
+        try:
+            r = sw_push_pending(db)
+        except SplitwiseError as e:
+            r = {"sent": 0, "error": str(e)}
+    finally:
+        _sw_lock.release()
+    waiting = False
+    if tid:
+        row = db.execute("SELECT sw_dirty FROM transactions WHERE id=?", (tid,)).fetchone()
+        waiting = bool(row and row[0])
+    else:
+        waiting = bool(db.execute("SELECT 1 FROM sw_deleted LIMIT 1").fetchone())
+    if waiting:
+        return {"ok": False, "error": (r["error"] or "Not sent yet") + " It will try again on the next sync."}
+    return {"ok": True}
 
 
 def run_sync_logged(db):
@@ -1798,6 +2024,8 @@ def splitwise_sync_now():
 def splitwise_disconnect():
     """Forget the key. Bills already brought in stay (they're tagged 'splitwise')."""
     db = get_db()
+    db.execute("UPDATE transactions SET sw_dirty=0")
+    db.execute("DELETE FROM sw_deleted")
     db.execute("DELETE FROM settings WHERE key IN (?, 'splitwise_cursor', 'splitwise_last_sync',"
                " 'splitwise_last_error', 'splitwise_user', 'splitwise_last_result')", (SW_KEY,))
     db.commit()
