@@ -631,3 +631,11 @@ details.card summary { cursor: pointer; color: var(--muted); }
 .ap-look { margin: 8px 0 4px; font-size: 14px; color: var(--text); }
 .ap-check { margin: 12px 0 4px; padding: 12px 14px; border: 1px solid var(--line-2); border-radius: 12px; background: #000; font-size: 13px; display: grid; gap: 6px; word-break: break-all; }
 .ap-check b { color: var(--text); }
+
+/* v0.5: sending to Splitwise */
+.sw-hint { margin-top: 8px; font-size: 12.5px; color: var(--green-2); }
+.sw-hint.off { color: var(--muted); }
+label.check-row { flex-direction: row; gap: 12px; align-items: flex-start; margin: 14px 0 6px; cursor: pointer;
+  font-size: 14px; font-weight: 500; color: var(--text); line-height: 1.35; }
+label.check-row input { width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--green); flex: none; }
+label.check-row small { color: var(--muted); font-weight: 400; font-size: 12px; }

@@ -49,6 +49,14 @@ function shiftMonth(m, n) {
   const d = new Date(y, mo - 1 + n, 1);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
+/** Splitwise sending is on (connected, and not switched off in Settings). */
+function swPushOn() { return S.settings?.splitwise_connected === "1" && S.settings?.splitwise_push !== "0"; }
+/** Add what happened with Splitwise to a "saved" message. */
+function swNote(r, done) {
+  const sw = r && r.splitwise;
+  if (!sw) return done;
+  return sw.ok ? `${done} · sent to Splitwise` : `${done}. Not in Splitwise yet: ${sw.error}`;
+}
 function toast(msg) {
   const t = $("#toast");
   t.textContent = msg; t.hidden = false;
@@ -327,8 +335,9 @@ function bindTxEdits(root, items) {
       const t = items.find((x) => x.id === +b.dataset.edit);
       if (t.type !== "settle") return openTx(t);
       const who = (t.splits[0] || {}).name || "a friend";
-      if (!(await ask(`${t.amount_cents > 0 ? `${who} paid you` : `You paid ${who}`} ${money(Math.abs(t.amount_cents))} on ${fmtDate(t.date)}. Delete this settle-up?`))) return;
-      await api(`/api/transactions/${t.id}`, { method: "DELETE" }); toast("Deleted"); render();
+      const inSw = t.splitwise_id && swPushOn() ? " It's also deleted in Splitwise." : "";
+      if (!(await ask(`${t.amount_cents > 0 ? `${who} paid you` : `You paid ${who}`} ${money(Math.abs(t.amount_cents))} on ${fmtDate(t.date)}. Delete this settle-up?${inSw}`))) return;
+      const r = await api(`/api/transactions/${t.id}`, { method: "DELETE" }); toast(swNote(r, "Deleted")); render();
     };
     b.addEventListener("click", open);
     b.addEventListener("keydown", (e) => e.key === "Enter" && open());
@@ -1051,7 +1060,8 @@ async function swSync(btn) {
   if (btn) { btn.disabled = true; btn.textContent = "Syncing…"; }
   try {
     const r = await api("/api/splitwise/sync", { method: "POST" });
-    toast(r.added || r.updated || r.removed ? `Splitwise: ${r.added} new, ${r.updated} changed, ${r.removed} removed` : "Splitwise: already up to date");
+    const parts = [r.sent ? `${r.sent} sent` : "", r.added ? `${r.added} new` : "", r.updated ? `${r.updated} changed` : "", r.removed ? `${r.removed} removed` : ""].filter(Boolean);
+    toast(parts.length ? `Splitwise: ${parts.join(", ")}` : "Splitwise: already up to date");
   } catch (err) { toast(err.message); }
   await loadMeta(); render();
 }
@@ -1082,10 +1092,11 @@ $("#settleForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const amount = toCents($("#settleAmount").value);
   if (!amount) return toast("Enter an amount");
+  let r;
   try {
-    await api(`/api/friends/${settleFriend.id}/settle`, { method: "POST", body: { amount: centsStr(amount), direction: settleDir, account_id: $("#settleAccount").value || null, date: $("#settleDate").value, description: $("#settleNote").value.trim() } });
+    r = await api(`/api/friends/${settleFriend.id}/settle`, { method: "POST", body: { amount: centsStr(amount), direction: settleDir, account_id: $("#settleAccount").value || null, date: $("#settleDate").value, description: $("#settleNote").value.trim() } });
   } catch (err) { return toast(err.message); }
-  settleDlg.close(); toast("Settled up"); render();
+  settleDlg.close(); toast(swNote(r, "Settled up")); render();
 });
 
 V.settings = async (el) => {
@@ -1225,7 +1236,8 @@ function swCard() {
     <div class="row2"><label>Bills you paid come out of<select id="swAcc"><option value="">— no account —</option>${accOpts}</select></label>
       <label>Bring in bills from<input type="date" id="swSince"></label></div>
     ${on ? "" : `<button type="button" class="btn primary" id="swConnect">Connect &amp; sync</button>`}
-    <p class="muted small-print">Each Splitwise bill comes in once: what you paid leaves the account above, only your share counts as spending, and the rest shows on <a href="#friends">Friends</a>. Payments in Splitwise become settle-ups. Edits and deletes in Splitwise follow along. It syncs by itself when you open the app (at most once an hour). Your key stays on your server.</p></div>`;
+    ${on ? `<label class="check-row"><input type="checkbox" id="swPush" ${S.settings.splitwise_push !== "0" ? "checked" : ""}> <span>Send bills I add here to Splitwise<br><small>Splits and settle-ups with your Splitwise friends go to Splitwise right away. Edits and deletes follow.</small></span></label>` : ""}
+    <p class="muted small-print">Each Splitwise bill comes in once: what you paid leaves the account above, only your share counts as spending, and the rest shows on <a href="#friends">Friends</a>. Payments in Splitwise become settle-ups. Edits and deletes in Splitwise follow along. It syncs by itself when you open the app (at most once an hour). Bills you split here with friends marked <span class="pill">Splitwise</span> are sent to Splitwise too. Friends you added only in Easy Finance stay here. Your key stays on your server.</p></div>`;
 }
 function bindSwCard(el) {
   const acc = $("#swAcc", el), since = $("#swSince", el), key = $("#swKey", el);
@@ -1239,6 +1251,7 @@ function bindSwCard(el) {
     since.addEventListener("change", async () => { if (!since.value) return; await save({ splitwise_since: since.value }); toast("Saved. The next sync goes back to this date."); });
     key.addEventListener("change", async () => { if (!key.value.trim()) return; await save({ splitwise_key: key.value.trim() }); key.value = ""; toast("Key saved"); swSync($("#swSync", el)); });
     $("#swSync", el).addEventListener("click", (e) => swSync(e.target));
+    $("#swPush", el).addEventListener("change", async (e) => { await save({ splitwise_push: e.target.checked ? "1" : "0" }); toast(e.target.checked ? "Bills you add here now go to Splitwise too" : "Bills you add here stay in Easy Finance"); });
     $("#swOff", el).addEventListener("click", async () => {
       if (!(await ask("Disconnect Splitwise? Bills already brought in stay (tagged “splitwise”). New ones stop coming in."))) return;
       await api("/api/splitwise/disconnect", { method: "POST" }); toast("Disconnected"); await loadMeta(); render();
@@ -1340,6 +1353,19 @@ function renderSplit() {
     $$("#txSplitRows [data-amt]").forEach((inp) => inp.addEventListener("input", () => { split.sel.set(+inp.dataset.amt, inp.value); split.amtTouched = true; autoShare(); updateSplitSum(); }));
   }
   updateSplitSum();
+  swHint();
+}
+function swHint() {
+  const el = $("#txSwHint");
+  const ids = split.payer ? [+split.payer] : [...split.sel.keys()];
+  if (!swPushOn() || !split.on || !ids.length) { el.hidden = true; return; }
+  const onSw = (id) => (S.friends || []).find((f) => f.id === id)?.splitwise_id;
+  const off = ids.filter((id) => !onSw(id)).map(friendName);
+  el.hidden = false;
+  el.className = "sw-hint" + (off.length === ids.length ? " off" : "");
+  el.textContent = off.length === ids.length
+    ? `Stays in Easy Finance only: ${off.join(", ")} ${off.length > 1 ? "aren't" : "isn't"} on Splitwise.`
+    : `↗ Also goes to Splitwise${off.length ? ` (without ${off.join(", ")}, not on Splitwise)` : ""}.`;
 }
 $("#txSplitOn").addEventListener("change", (e) => {
   split.on = e.target.checked;
@@ -1348,6 +1374,7 @@ $("#txSplitOn").addEventListener("change", (e) => {
 });
 $("#txPayer").addEventListener("change", (e) => {
   split.payer = e.target.value; split.shareTouched = false;
+  swHint();
   if (split.payer) evenSplit(); else if (!split.amtTouched) evenSplit(); else autoShare();
   renderSplit();
 });
@@ -1403,7 +1430,12 @@ function openTx(t = null) {
   $("#txSaveAnother").hidden = !!t;
   $("#txSource").hidden = true;
   resetSplit(t);
-  if (t?.splitwise_id) { $("#txSource").innerHTML = `<div><b>From Splitwise</b> <small>· changes made in Splitwise will replace edits made here</small></div>`; $("#txSource").hidden = false; }
+  if (t?.splitwise_id) {
+    const note = !swPushOn() ? "changes made in Splitwise will replace edits made here"
+      : t.sw_full ? "changes you save here are sent to Splitwise too"
+      : "this bill has more people in Splitwise: the description and date are sent from here, but change amounts in Splitwise";
+    $("#txSource").innerHTML = `<div><b>In Splitwise</b> <small>· ${note}</small></div>`; $("#txSource").hidden = false;
+  }
   renderTxCats();
   txDlg.showModal();
   setTimeout(() => $("#txAmount").focus(), 30);
@@ -1432,12 +1464,13 @@ async function saveTx(keepOpen) {
       Object.assign(body, { splits: parts, share: centsStr(share) });
     }
   }
+  let r;
   try {
-    if (txEditing) await api(`/api/transactions/${txEditing.id}`, { method: "PUT", body });
-    else await api("/api/transactions", { method: "POST", body });
+    if (txEditing) r = await api(`/api/transactions/${txEditing.id}`, { method: "PUT", body });
+    else r = await api("/api/transactions", { method: "POST", body });
   } catch (e) { return toast(e.message); }
   if (body.account_id) localStorageSet("ef-last-account", body.account_id);
-  toast(txEditing ? "Updated" : `${{ income: "Income", expense: "Expense", transfer: "Transfer" }[txType]} added`);
+  toast(swNote(r, txEditing ? "Updated" : `${{ income: "Income", expense: "Expense", transfer: "Transfer" }[txType]} added`));
   if (keepOpen) { $("#txAmount").value = ""; $("#txDesc").value = ""; resetSplit(null); renderSplit(); $("#txAmount").focus(); }
   else txDlg.close();
   render();
@@ -1445,9 +1478,10 @@ async function saveTx(keepOpen) {
 $("#txForm").addEventListener("submit", (e) => { e.preventDefault(); saveTx(false); });
 $("#txSaveAnother").addEventListener("click", () => saveTx(true));
 $("#txDelete").addEventListener("click", async () => {
-  if (!txEditing || !(await ask("Delete this transaction?"))) return;
-  await api(`/api/transactions/${txEditing.id}`, { method: "DELETE" });
-  txDlg.close(); toast("Deleted"); render();
+  const inSw = txEditing?.splitwise_id && swPushOn();
+  if (!txEditing || !(await ask(inSw ? "Delete this transaction? It's also deleted in Splitwise, for everyone in it." : "Delete this transaction?"))) return;
+  const r = await api(`/api/transactions/${txEditing.id}`, { method: "DELETE" });
+  txDlg.close(); toast(swNote(r, "Deleted")); render();
 });
 
 /* ---------------------------------------------------------------- Apple Pay: pre-filled add sheet from a link */
